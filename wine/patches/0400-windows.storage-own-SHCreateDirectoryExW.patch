@@ -1,0 +1,136 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] windows.storage: its own SHCreateDirectoryExW
+
+Purpose: Windows 8.1's explorer.exe, run with Windows 8.1's shell32.dll,
+hung at start with no window, using a whole CPU core.
+Windows behavior: Windows 8.1's shell32.dll imports SHCreateDirectoryExW
+from api-ms-win-shell-shellfolders-l1-1-0 (its import table, as winedump
+lists it).
+Wine before: Wine's apiset schema sends that api set to
+windows.storage.dll, but its windows.storage.dll imports SHCreateDirectoryExW from shell32, which
+here is Windows 8.1's; shell32 and windows.storage jumped to each other
+forever (winedbg: explorer's call of SHELL32 ordinal 165,
+SHCreateDirectory, never returned).
+Change: windows.storage.dll implements SHCreateDirectoryExW itself, the
+same way as Wine's shell32 (shlfileop.c): create the directory, and on
+failure its parents one by one, sending SHCNE_MKDIR for each one made.
+SHChangeNotify still comes from shell32.
+Evidence: with this DLL, Windows 8.1's explorer.exe gets past that call
+and stops later at shcore's SHAllocShared, a stub.
+Scope: windows.storage.dll's SHCreateDirectoryExW only; the other 13
+api-ms-win-shell-shellfolders functions windows.storage still takes
+from shell32.
+---
+ dlls/windows.storage/Makefile.in    |  1 +
+ dlls/windows.storage/shellfolders.c | 93 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 94 insertions(+)
+
+diff --git a/dlls/windows.storage/Makefile.in b/dlls/windows.storage/Makefile.in
+index bb446a2..2217919 100644
+--- a/dlls/windows.storage/Makefile.in
++++ b/dlls/windows.storage/Makefile.in
+@@ -4,4 +4,5 @@ IMPORTS = shell32 combase
+ SOURCES = \
+ 	classes.idl \
+ 	main.c \
++	shellfolders.c \
+ 	streams.c
+diff --git a/dlls/windows.storage/shellfolders.c b/dlls/windows.storage/shellfolders.c
+new file mode 100644
+index 0000000..6dab646
+--- /dev/null
++++ b/dlls/windows.storage/shellfolders.c
+@@ -0,0 +1,93 @@
++/*
++ * api-ms-win-shell-shellfolders functions windows.storage implements itself
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#define WINSHELLAPI
++#include "shlobj.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(storage);
++
++/* Not taken from shell32: a Windows 8.1 shell32.dll sends this function
++ * here through api-ms-win-shell-shellfolders, so shell32 must not be
++ * called for it. */
++
++static DWORD create_one_directory( const WCHAR *path, SECURITY_ATTRIBUTES *sec )
++{
++    if (!CreateDirectoryW( path, sec )) return GetLastError();
++    SHChangeNotify( SHCNE_MKDIR, SHCNF_PATHW, path, NULL );
++    return ERROR_SUCCESS;
++}
++
++static BOOL is_relative( const WCHAR *path )
++{
++    if (!path || !*path) return TRUE;
++    if (path[0] == '\\') return FALSE;
++    if (path[1] == ':') return FALSE;
++    return TRUE;
++}
++
++/*************************************************************************
++ * SHCreateDirectoryExW      (windows.storage.@)
++ */
++int WINAPI SHCreateDirectoryExW( HWND hwnd, const WCHAR *path, SECURITY_ATTRIBUTES *sec )
++{
++    WCHAR temp[MAX_PATH + 1], *end, *slash;
++    int ret = ERROR_BAD_PATHNAME;
++
++    TRACE( "(%p, %s, %p)\n", hwnd, debugstr_w( path ), sec );
++
++    if (is_relative( path ))
++    {
++        SetLastError( ret );
++        return ret;
++    }
++
++    ret = create_one_directory( path, sec );
++    /* only these errors are worth creating the parents for */
++    if (ret != ERROR_SUCCESS && ret != ERROR_FILE_EXISTS &&
++        ret != ERROR_ALREADY_EXISTS && ret != ERROR_FILENAME_EXCED_RANGE)
++    {
++        lstrcpynW( temp, path, MAX_PATH );
++        end = temp + lstrlenW( temp );
++        if (end > temp && end[-1] != '\\') { *end++ = '\\'; *end = 0; }
++
++        slash = temp + 3;
++        while (*slash)
++        {
++            while (*slash && *slash != '\\') slash++;
++            if (*slash)
++            {
++                *slash = 0;
++                ret = create_one_directory( temp, slash + 1 == end ? sec : NULL );
++            }
++            *slash++ = '\\';
++        }
++    }
++
++    if (ret && hwnd && ret != ERROR_CANCELLED && ret != ERROR_ALREADY_EXISTS)
++    {
++        FIXME( "no error dialog for %s, error %d\n", debugstr_w( path ), ret );
++        ret = ERROR_CANCELLED;
++    }
++    return ret;
++}

@@ -1,0 +1,702 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] shcore: Add 16 functions Wine has in shlwapi
+
+Purpose: Windows 8.1's explorer.exe stopped on "Unimplemented function
+shcore.dll.PathBuildRootA" (shcore ordinal 173), and 15 more of shcore's
+stubs that Wine's shlwapi implements are imported by the Windows 8.1
+DLLs it loads.
+Windows behavior: Windows 8.1's shcore exports SHIsEmptyStream (102),
+SHGetValueGoodBootW (125), SHLoadRegUIStringW (126),
+IUnknown_ProfferService (140), IUnknown_GetClassID (142), StrRetToStrW
+(143), StrRetToBSTR (144), StrRetToBufW (145), SHAnsiToUnicodeCP (150),
+SHUnicodeToAnsiCP (151), SHWaitForSendMessageThread (160),
+PathIsNetworkPathW (170), PathIsNetworkPathA (171), PathBuildRootW
+(172), PathBuildRootA (173) and SHGetObjectCompatFlags (193). Windows
+8.1's shell32, shlwapi, propsys, settingsyncpolicy and explorer.exe
+import them from shcore; Windows 8.1's shlwapi does not have its own.
+Wine before: shcore had stubs; shlwapi has the code.
+Change: copy shlwapi's code into shcore. Forwarding to shlwapi would loop
+when Windows 8.1's shlwapi is used. IUnknown_ProfferService uses shcore's
+IUnknown_QueryService; PathIsNetworkPath looks up shell32 ordinal 66
+itself. SHLoadIndirectString, SHTruncateString and PathGetDriveNumber
+come from kernelbase, ConvertINetUnicodeToMultiByte from mlang,
+SysAllocString from oleaut32.
+Evidence: a test through shcore's ordinals gets "D:\" from
+PathBuildRootA(3), TRUE for "\\srv\share" and FALSE for "C:\x" from
+PathIsNetworkPathW, "hello" from StrRetToBufW, and 4 from
+SHAnsiToUnicodeCP("abc"). Windows 8.1's explorer.exe then stops later on
+shcore ordinal 210, which Wine does not export.
+Scope: shcore ordinals listed above; the signatures are shlwapi's and
+were not checked against Windows 8.1's shcore.
+---
+ dlls/shcore/Makefile.in |   4 +-
+ dlls/shcore/main.c      | 570 ++++++++++++++++++++++++++++++++++++++++++++++++
+ dlls/shcore/shcore.spec |  32 +--
+ 3 files changed, 588 insertions(+), 18 deletions(-)
+
+diff --git a/dlls/shcore/Makefile.in b/dlls/shcore/Makefile.in
+index fd07a9e..a3b99ac 100644
+--- a/dlls/shcore/Makefile.in
++++ b/dlls/shcore/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = shcore.dll
+ IMPORTLIB = shcore
+-IMPORTS   = advapi32
+-DELAYIMPORTS = user32 ole32
++IMPORTS   = advapi32 kernelbase
++DELAYIMPORTS = user32 ole32 oleaut32 mlang
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+diff --git a/dlls/shcore/main.c b/dlls/shcore/main.c
+index c11bc1b..d62ed19 100644
+--- a/dlls/shcore/main.c
++++ b/dlls/shcore/main.c
+@@ -32,6 +32,9 @@
+ #include "shcore.h"
+ #define WINSHLWAPI
+ #include "shlwapi.h"
++#include "shobjidl.h"
++#include "mlang.h"
++#include "ddeml.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -2765,3 +2768,570 @@ BOOL WINAPI SHQueueUserWorkItem(LPTHREAD_START_ROUTINE callback, void *context,
+ 
+     return QueueUserWorkItem(callback, context, pool_flags);
+ }
++
++/* The functions from here on are shlwapi's, copied for the Windows 8.1 DLLs
++ * that import them from shcore (Windows 8.1's own shlwapi among them). */
++
++DWORD WINAPI SHTruncateString( char *str, DWORD size );
++
++/* shell32 ordinal 66, IsNetDrive */
++static BOOL is_net_drive( int drive )
++{
++    static BOOL (WINAPI *func)( int );
++    HMODULE shell32;
++
++    if (!func)
++    {
++        if (!(shell32 = LoadLibraryW( L"shell32.dll" ))) return FALSE;
++        if (!(func = (void *)GetProcAddress( shell32, (const char *)66 ))) return FALSE;
++    }
++    return func( drive );
++}
++
++static HRESULT _SHStrDupAToBSTR(LPCSTR src, BSTR *pBstrOut)
++{
++    *pBstrOut = NULL;
++
++    if (src)
++    {
++        INT len = MultiByteToWideChar(CP_ACP, 0, src, -1, NULL, 0);
++        WCHAR *szTemp = malloc(len * sizeof(WCHAR));
++
++        if (szTemp)
++        {
++            MultiByteToWideChar(CP_ACP, 0, src, -1, szTemp, len);
++            *pBstrOut = SysAllocString(szTemp);
++            free(szTemp);
++
++            if (*pBstrOut)
++                return S_OK;
++        }
++    }
++    return E_OUTOFMEMORY;
++}
++
++/* return flags for SHGetObjectCompatFlags, names derived from registry value names */
++#define OBJCOMPAT_OTNEEDSSFCACHE           0x00000001
++#define OBJCOMPAT_NO_WEBVIEW               0x00000002
++#define OBJCOMPAT_UNBINDABLE               0x00000004
++#define OBJCOMPAT_PINDLL                   0x00000008
++#define OBJCOMPAT_NEEDSFILESYSANCESTOR     0x00000010
++#define OBJCOMPAT_NOTAFILESYSTEM           0x00000020
++#define OBJCOMPAT_CTXMENU_NOVERBS          0x00000040
++#define OBJCOMPAT_CTXMENU_LIMITEDQI        0x00000080
++#define OBJCOMPAT_COCREATESHELLFOLDERONLY  0x00000100
++#define OBJCOMPAT_NEEDSSTORAGEANCESTOR     0x00000200
++#define OBJCOMPAT_NOLEGACYWEBVIEW          0x00000400
++#define OBJCOMPAT_CTXMENU_XPQCMFLAGS       0x00001000
++#define OBJCOMPAT_NOIPROPERTYSTORE         0x00002000
++
++/* a search table for compatibility flags */
++struct objcompat_entry {
++    const WCHAR name[30];
++    DWORD value;
++};
++
++/* expected to be sorted by name */
++#define OBJCOMPAT_ENTRY(name) { L""#name, OBJCOMPAT_##name }
++static const struct objcompat_entry objcompat_table[] = {
++    OBJCOMPAT_ENTRY(COCREATESHELLFOLDERONLY),
++    OBJCOMPAT_ENTRY(CTXMENU_LIMITEDQI),
++    OBJCOMPAT_ENTRY(CTXMENU_NOVERBS),
++    OBJCOMPAT_ENTRY(CTXMENU_XPQCMFLAGS),
++    OBJCOMPAT_ENTRY(NEEDSFILESYSANCESTOR),
++    OBJCOMPAT_ENTRY(NEEDSSTORAGEANCESTOR),
++    OBJCOMPAT_ENTRY(NOIPROPERTYSTORE),
++    OBJCOMPAT_ENTRY(NOLEGACYWEBVIEW),
++    OBJCOMPAT_ENTRY(NOTAFILESYSTEM),
++    OBJCOMPAT_ENTRY(NO_WEBVIEW),
++    OBJCOMPAT_ENTRY(OTNEEDSSFCACHE),
++    OBJCOMPAT_ENTRY(PINDLL),
++    OBJCOMPAT_ENTRY(UNBINDABLE),
++};
++#undef OBJCOMPAT_ENTRY
++
++/*************************************************************************
++ *      SHIsEmptyStream        [SHCORE.102]
++ */
++BOOL WINAPI SHIsEmptyStream(IStream *lpStream)
++{
++  STATSTG statstg;
++  BOOL bRet = TRUE;
++
++  TRACE("(%p)\n", lpStream);
++
++  memset(&statstg, 0, sizeof(statstg));
++
++  if(SUCCEEDED(IStream_Stat(lpStream, &statstg, 1)))
++  {
++    if(statstg.cbSize.QuadPart)
++      bRet = FALSE; /* Non-Zero */
++  }
++  else
++  {
++    DWORD dummy, read_len;
++
++    /* Try to read from the stream */
++    if (SUCCEEDED(IStream_Read(lpStream, &dummy, sizeof(dummy), &read_len)) && read_len == sizeof(dummy))
++    {
++      LARGE_INTEGER zero;
++      zero.QuadPart = 0;
++
++      IStream_Seek(lpStream, zero, 0, NULL);
++      bRet = FALSE; /* Non-Zero */
++    }
++  }
++  return bRet;
++}
++
++/*************************************************************************
++ *      SHGetValueGoodBootW        [SHCORE.125]
++ */
++DWORD WINAPI SHGetValueGoodBootW(HKEY hkey, LPCWSTR pSubKey, LPCWSTR pValue,
++                         LPDWORD pwType, LPVOID pvData, LPDWORD pbData)
++{
++  if (GetSystemMetrics(SM_CLEANBOOT))
++    return ERROR_INVALID_FUNCTION;
++  return SHGetValueW(hkey, pSubKey, pValue, pwType, pvData, pbData);
++}
++
++/*************************************************************************
++ *      SHLoadRegUIStringW        [SHCORE.126]
++ */
++HRESULT WINAPI SHLoadRegUIStringW(HKEY hkey, LPCWSTR value, LPWSTR buf, DWORD size)
++{
++    DWORD type, sz = size * sizeof(WCHAR);
++
++    if(RegQueryValueExW(hkey, value, NULL, &type, (LPBYTE)buf, &sz) != ERROR_SUCCESS)
++        return E_FAIL;
++
++    return SHLoadIndirectString(buf, buf, size, NULL);
++}
++
++/*************************************************************************
++ *      IUnknown_ProfferService        [SHCORE.140]
++ */
++HRESULT WINAPI IUnknown_ProfferService(IUnknown *lpUnknown, REFGUID service, IServiceProvider *pService, DWORD *pCookie)
++{
++    IProfferService *proffer;
++    HRESULT hr;
++
++    TRACE("%p %s %p %p\n", lpUnknown, debugstr_guid(service), pService, pCookie);
++
++    hr = IUnknown_QueryService(lpUnknown, &IID_IProfferService, &IID_IProfferService, (void**)&proffer);
++    if (hr == S_OK)
++    {
++        if (pService)
++            hr = IProfferService_ProfferService(proffer, service, pService, pCookie);
++        else
++        {
++            hr = IProfferService_RevokeService(proffer, *pCookie);
++            *pCookie = 0;
++        }
++
++        IProfferService_Release(proffer);
++    }
++
++    return hr;
++}
++
++/*************************************************************************
++ *      IUnknown_GetClassID        [SHCORE.142]
++ */
++HRESULT WINAPI IUnknown_GetClassID(IUnknown *lpUnknown, CLSID *clsid)
++{
++    IPersist *persist;
++    HRESULT hr;
++
++    TRACE("(%p, %p)\n", lpUnknown, clsid);
++
++    if (!lpUnknown)
++    {
++        memset(clsid, 0, sizeof(*clsid));
++        return E_FAIL;
++    }
++
++    hr = IUnknown_QueryInterface(lpUnknown, &IID_IPersist, (void**)&persist);
++    if (hr != S_OK)
++    {
++        hr = IUnknown_QueryInterface(lpUnknown, &IID_IPersistFolder, (void**)&persist);
++        if (hr != S_OK)
++            return hr;
++    }
++
++    hr = IPersist_GetClassID(persist, clsid);
++    IPersist_Release(persist);
++    return hr;
++}
++
++/*************************************************************************
++ *      StrRetToStrW        [SHCORE.143]
++ */
++HRESULT WINAPI StrRetToStrW(LPSTRRET lpStrRet, const ITEMIDLIST *pidl, LPWSTR *ppszName)
++{
++  HRESULT hRet = E_FAIL;
++
++  switch (lpStrRet->uType)
++  {
++  case STRRET_WSTR:
++    hRet = SHStrDupW(lpStrRet->pOleStr, ppszName);
++    CoTaskMemFree(lpStrRet->pOleStr);
++    break;
++
++  case STRRET_CSTR:
++    hRet = SHStrDupA(lpStrRet->cStr, ppszName);
++    break;
++
++  case STRRET_OFFSET:
++    hRet = SHStrDupA(((LPCSTR)&pidl->mkid) + lpStrRet->uOffset, ppszName);
++    break;
++
++  default:
++    *ppszName = NULL;
++  }
++
++  return hRet;
++}
++
++/*************************************************************************
++ *      StrRetToBSTR        [SHCORE.144]
++ */
++HRESULT WINAPI StrRetToBSTR(STRRET *lpStrRet, LPCITEMIDLIST pidl, BSTR* pBstrOut)
++{
++  HRESULT hRet = E_FAIL;
++
++  switch (lpStrRet->uType)
++  {
++  case STRRET_WSTR:
++    *pBstrOut = SysAllocString(lpStrRet->pOleStr);
++    if (*pBstrOut)
++      hRet = S_OK;
++    CoTaskMemFree(lpStrRet->pOleStr);
++    break;
++
++  case STRRET_CSTR:
++    hRet = _SHStrDupAToBSTR(lpStrRet->cStr, pBstrOut);
++    break;
++
++  case STRRET_OFFSET:
++    hRet = _SHStrDupAToBSTR(((LPCSTR)&pidl->mkid) + lpStrRet->uOffset, pBstrOut);
++    break;
++
++  default:
++    *pBstrOut = NULL;
++  }
++
++  return hRet;
++}
++
++/*************************************************************************
++ *      StrRetToBufW        [SHCORE.145]
++ */
++HRESULT WINAPI StrRetToBufW (LPSTRRET src, const ITEMIDLIST *pidl, LPWSTR dest, UINT len)
++{
++    TRACE("dest=%p len=0x%x strret=%p pidl=%p\n", dest, len, src, pidl);
++
++    if (!dest || !len)
++        return E_FAIL;
++
++    if (!src)
++    {
++        WARN("Invalid lpStrRet would crash under Win32!\n");
++        *dest = '\0';
++        return E_FAIL;
++    }
++
++    *dest = '\0';
++
++    switch (src->uType) {
++    case STRRET_WSTR: {
++        size_t dst_len;
++        if (!src->pOleStr)
++            return E_FAIL;
++        dst_len = lstrlenW(src->pOleStr);
++        memcpy(dest, src->pOleStr, min(dst_len, len-1) * sizeof(WCHAR));
++        dest[min(dst_len, len-1)] = 0;
++        CoTaskMemFree(src->pOleStr);
++        if (len <= dst_len)
++        {
++            dest[0] = 0;
++            return E_NOT_SUFFICIENT_BUFFER;
++        }
++        break;
++    }
++
++    case STRRET_CSTR:
++        if (!MultiByteToWideChar( CP_ACP, 0, src->cStr, -1, dest, len ))
++            dest[len-1] = 0;
++        break;
++
++    case STRRET_OFFSET:
++        if (pidl)
++	{
++            if (!MultiByteToWideChar( CP_ACP, 0, ((LPCSTR)&pidl->mkid)+src->uOffset, -1,
++                                      dest, len ))
++                dest[len-1] = 0;
++        }
++        break;
++
++    default:
++        WARN("unknown type!\n");
++        return E_FAIL;
++    }
++
++    return S_OK;
++}
++
++/*************************************************************************
++ *      SHAnsiToUnicodeCP        [SHCORE.150]
++ */
++DWORD WINAPI SHAnsiToUnicodeCP(DWORD dwCp, LPCSTR lpSrcStr, LPWSTR lpDstStr, int iLen)
++{
++  DWORD dwRet;
++
++  dwRet = MultiByteToWideChar(dwCp, 0, lpSrcStr, -1, lpDstStr, iLen);
++  TRACE("%s->%s,ret=%ld\n", debugstr_a(lpSrcStr), debugstr_w(lpDstStr), dwRet);
++  return dwRet;
++}
++
++/*************************************************************************
++ *      SHUnicodeToAnsiCP        [SHCORE.151]
++ */
++DWORD WINAPI SHUnicodeToAnsiCP(UINT CodePage, LPCWSTR lpSrcStr, LPSTR lpDstStr, int dstlen)
++{
++  static const WCHAR emptyW[] = { '\0' };
++  int len , reqLen;
++  LPSTR mem;
++
++  if (!lpDstStr || !dstlen)
++    return 0;
++
++  if (!lpSrcStr)
++    lpSrcStr = emptyW;
++
++  *lpDstStr = '\0';
++
++  len = lstrlenW(lpSrcStr) + 1;
++
++  switch (CodePage)
++  {
++  case CP_WINUNICODE:
++    CodePage = CP_UTF8; /* Fall through... */
++  case 0x0000C350: /* FIXME: CP_ #define */
++  case CP_UTF7:
++  case CP_UTF8:
++    {
++      DWORD dwMode = 0;
++      INT lenW = len - 1;
++      INT needed = dstlen - 1;
++      HRESULT hr;
++
++      /* try the user supplied buffer first */
++      hr = ConvertINetUnicodeToMultiByte(&dwMode, CodePage, lpSrcStr, &lenW, lpDstStr, &needed);
++      if (hr == S_OK)
++      {
++        lpDstStr[needed] = '\0';
++        return needed + 1;
++      }
++
++      /* user buffer too small. exclude termination and copy as much as possible */
++      lenW = len;
++      hr = ConvertINetUnicodeToMultiByte(&dwMode, CodePage, lpSrcStr, &lenW, NULL, &needed);
++      needed++;
++      mem = malloc(needed);
++      if (!mem)
++        return 0;
++
++      hr = ConvertINetUnicodeToMultiByte(&dwMode, CodePage, lpSrcStr, &len, mem, &needed);
++      if (hr == S_OK)
++      {
++          reqLen = SHTruncateString(mem, dstlen);
++          if (reqLen > 0) memcpy(lpDstStr, mem, reqLen-1);
++      }
++      free(mem);
++      return 0;
++    }
++  default:
++    break;
++  }
++
++  /* try the user supplied buffer first */
++  reqLen = WideCharToMultiByte(CodePage, 0, lpSrcStr, len, lpDstStr, dstlen, NULL, NULL);
++
++  if (!reqLen && GetLastError() == ERROR_INSUFFICIENT_BUFFER)
++  {
++    reqLen = WideCharToMultiByte(CodePage, 0, lpSrcStr, len, NULL, 0, NULL, NULL);
++    if (reqLen)
++    {
++      mem = malloc(reqLen);
++      if (mem)
++      {
++        WideCharToMultiByte(CodePage, 0, lpSrcStr, len, mem, reqLen, NULL, NULL);
++
++        reqLen = SHTruncateString(mem, dstlen -1);
++        reqLen++;
++
++        lstrcpynA(lpDstStr, mem, reqLen);
++        free(mem);
++        lpDstStr[reqLen-1] = '\0';
++      }
++    }
++  }
++  return reqLen;
++}
++
++/*************************************************************************
++ *      SHWaitForSendMessageThread        [SHCORE.160]
++ */
++DWORD WINAPI SHWaitForSendMessageThread(HANDLE hand, DWORD dwTimeout)
++{
++  DWORD dwEndTicks = GetTickCount() + dwTimeout;
++  DWORD dwRet;
++
++  while ((dwRet = MsgWaitForMultipleObjectsEx(1, &hand, dwTimeout, QS_SENDMESSAGE, 0)) == 1)
++  {
++    MSG msg;
++
++    PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
++
++    if (dwTimeout != INFINITE)
++    {
++        if ((int)(dwTimeout = dwEndTicks - GetTickCount()) <= 0)
++            return WAIT_TIMEOUT;
++    }
++  }
++
++  return dwRet;
++}
++
++/*************************************************************************
++ *      PathIsNetworkPathW        [SHCORE.170]
++ */
++BOOL WINAPI PathIsNetworkPathW(LPCWSTR lpszPath)
++{
++  int dwDriveNum;
++
++  TRACE("(%s)\n", debugstr_w(lpszPath));
++
++  if (!lpszPath)
++    return FALSE;
++  if (*lpszPath == '\\' && lpszPath[1] == '\\')
++    return TRUE;
++  dwDriveNum = PathGetDriveNumberW(lpszPath);
++  if (dwDriveNum == -1)
++    return FALSE;
++  return is_net_drive(dwDriveNum);
++}
++
++/*************************************************************************
++ *      PathIsNetworkPathA        [SHCORE.171]
++ */
++BOOL WINAPI PathIsNetworkPathA(LPCSTR lpszPath)
++{
++  int dwDriveNum;
++
++  TRACE("(%s)\n",debugstr_a(lpszPath));
++
++  if (!lpszPath)
++    return FALSE;
++  if (*lpszPath == '\\' && lpszPath[1] == '\\')
++    return TRUE;
++  dwDriveNum = PathGetDriveNumberA(lpszPath);
++  if (dwDriveNum == -1)
++    return FALSE;
++  return is_net_drive(dwDriveNum);
++}
++
++/*************************************************************************
++ *      PathBuildRootW        [SHCORE.172]
++ */
++LPWSTR WINAPI PathBuildRootW(LPWSTR lpszPath, int drive)
++{
++  TRACE("(%p,%d)\n", lpszPath, drive);
++
++  if (lpszPath && drive >= 0 && drive < 26)
++  {
++    lpszPath[0] = 'A' + drive;
++    lpszPath[1] = ':';
++    lpszPath[2] = '\\';
++    lpszPath[3] = '\0';
++  }
++  return lpszPath;
++}
++
++/*************************************************************************
++ *      PathBuildRootA        [SHCORE.173]
++ */
++LPSTR WINAPI PathBuildRootA(LPSTR lpszPath, int drive)
++{
++  TRACE("(%p,%d)\n", lpszPath, drive);
++
++  if (lpszPath && drive >= 0 && drive < 26)
++  {
++    lpszPath[0] = 'A' + drive;
++    lpszPath[1] = ':';
++    lpszPath[2] = '\\';
++    lpszPath[3] = '\0';
++  }
++  return lpszPath;
++}
++
++/*************************************************************************
++ *      SHGetObjectCompatFlags        [SHCORE.193]
++ */
++DWORD WINAPI SHGetObjectCompatFlags(IUnknown *pUnk, const CLSID *clsid)
++{
++    static const WCHAR compatpathW[] =
++        L"Software\\Microsoft\\Windows\\CurrentVersion\\ShellCompatibility\\Objects\\%s";
++    WCHAR strW[ARRAY_SIZE(compatpathW) + 38 /* { CLSID } */];
++    DWORD ret, length = ARRAY_SIZE(strW);
++    OLECHAR *clsid_str;
++    HKEY key;
++    INT i;
++
++    TRACE("%p %s\n", pUnk, debugstr_guid(clsid));
++
++    if (!pUnk && !clsid) return 0;
++
++    if (pUnk && !clsid)
++    {
++        FIXME("iface not handled\n");
++        return 0;
++    }
++
++    StringFromCLSID(clsid, &clsid_str);
++    swprintf(strW, ARRAY_SIZE(strW), compatpathW, clsid_str);
++    CoTaskMemFree(clsid_str);
++
++    ret = RegOpenKeyW(HKEY_LOCAL_MACHINE, strW, &key);
++    if (ret != ERROR_SUCCESS) return 0;
++
++    /* now collect flag values */
++    ret = 0;
++    for (i = 0; RegEnumValueW(key, i, strW, &length, NULL, NULL, NULL, NULL) == ERROR_SUCCESS; i++)
++    {
++        INT left, right, res, x;
++
++        /* search in table */
++        left  = 0;
++        right = ARRAY_SIZE(objcompat_table) - 1;
++
++        while (right >= left) {
++            x = (left + right) / 2;
++            res = wcscmp(strW, objcompat_table[x].name);
++            if (res == 0)
++            {
++                ret |= objcompat_table[x].value;
++                break;
++            }
++            else if (res < 0)
++                right = x - 1;
++            else
++                left = x + 1;
++        }
++
++        length = ARRAY_SIZE(strW);
++    }
++
++    return ret;
++}
+diff --git a/dlls/shcore/shcore.spec b/dlls/shcore/shcore.spec
+index cd58658..bde29a0 100644
+--- a/dlls/shcore/shcore.spec
++++ b/dlls/shcore/shcore.spec
+@@ -98,7 +98,7 @@
+ 
+ 100 stub -noname SHManagedCreateStreamOnFile
+ 101 stub -noname SHManagedCreateFile
+-102 stub -noname SHIsEmptyStream
++102 stdcall -noname SHIsEmptyStream(ptr)
+ 103 stub -noname MapWin32ErrorToSTG
+ 104 stub -noname ModeToCreateFileFlags
+ 105 stub -noname CreateTempStreamName
+@@ -116,30 +116,30 @@
+ 122 stub SHRegGetValueFromHKCUHKLM
+ 123 stdcall -noname SHRegGetBoolValueFromHKCUHKLM(wstr wstr long)
+ 124 stub -noname SHGetValueGoodBootA
+-125 stub -noname SHGetValueGoodBootW
+-126 stub -noname SHLoadRegUIStringW
++125 stdcall -noname SHGetValueGoodBootW(long wstr wstr ptr ptr ptr)
++126 stdcall -noname SHLoadRegUIStringW(ptr wstr ptr long)
+ 127 stub -noname QuerySourceCreateFromKeyEx
+ 130 stub -noname SHGlobalCounterGetValue
+ 131 stub -noname SHGlobalCounterIncrement
+ 132 stub -noname SHGlobalCounterDecrement
+ 133 stub -noname SHGlobalCounterSetValue
+-140 stub -noname IUnknown_ProfferService
++140 stdcall -noname IUnknown_ProfferService(ptr ptr ptr ptr)
+ 141 stub -noname IUnknown_RemoveBackReferences
+-142 stub -noname IUnknown_GetClassID
+-143 stub -noname StrRetToStrW
+-144 stub -noname StrRetToBSTR
+-145 stub -noname StrRetToBufW
+-150 stub -noname SHAnsiToUnicodeCP
+-151 stub -noname SHUnicodeToAnsiCP
++142 stdcall -noname IUnknown_GetClassID(ptr ptr)
++143 stdcall -noname StrRetToStrW(ptr ptr ptr)
++144 stdcall -noname StrRetToBSTR(ptr ptr ptr)
++145 stdcall -noname StrRetToBufW(ptr ptr ptr long)
++150 stdcall -noname SHAnsiToUnicodeCP(long str ptr long)
++151 stdcall -noname SHUnicodeToAnsiCP(long wstr ptr long)
+ 152 stub -noname SHUnicodeToAnsiCPAlloc
+ 153 stub -noname SHAnsiToUnicodeCPAlloc
+-160 stub -noname SHWaitForSendMessageThread
++160 stdcall -noname SHWaitForSendMessageThread(ptr long)
+ 161 stub -noname SHWaitForThreadWithWakeMask
+ 162 stdcall -noname SHQueueUserWorkItem(ptr ptr long long ptr str long)
+-170 stub -noname PathIsNetworkPathW
+-171 stub -noname PathIsNetworkPathA
+-172 stub -noname PathBuildRootW
+-173 stub -noname PathBuildRootA
++170 stdcall -noname PathIsNetworkPathW(wstr)
++171 stdcall -noname PathIsNetworkPathA(str)
++172 stdcall -noname PathBuildRootW(ptr long)
++173 stdcall -noname PathBuildRootA(ptr long)
+ 174 stub -noname DriveType
+ 175 stub -noname IsNetDrive
+ 181 stdcall -noname SHMapHandle(long long long long long)
+@@ -154,7 +154,7 @@
+ 190 stub -noname SHWindowsPolicy
+ 191 stub -noname SHWindowsPolicyGetValue
+ 192 stub -noname IsAppCompatModeEnabled
+-193 stub -noname SHGetObjectCompatFlags
++193 stdcall -noname SHGetObjectCompatFlags(ptr ptr)
+ 200 stub -noname GUIDFromStringW
+ 220 stub -noname GetPhysicalDpiForDevice
+ 222 stub -noname ScaleRelativePixelsForDevice

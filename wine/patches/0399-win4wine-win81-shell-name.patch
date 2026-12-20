@@ -1,0 +1,47 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] include: the win81 shell name
+
+Purpose: patches for the Windows 8.1 shell session ask for it by name, as
+the Windows 7, ReactOS and Windows 2000 sessions are asked for.
+Windows behavior: none; this is win4wine's own session switch.
+Wine before: WIN4WINE_SHELL=win81 gave WIN4WINE_SHELL_OTHER.
+Change: WIN4WINE_SHELL_WIN81, given for win81 in any case.
+Evidence: the stored-DACL and free-threaded-marshaler patches for Windows
+8.1 use it; without it they do not compile.
+Scope: sessions with WIN4WINE_SHELL=win81.
+
+---
+ include/wine/win4wine.h | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/include/wine/win4wine.h b/include/wine/win4wine.h
+index 6a95c55..1f0ff97 100644
+--- a/include/wine/win4wine.h
++++ b/include/wine/win4wine.h
+@@ -8,7 +8,7 @@
+  * environment.
+  *
+  * WIN4WINE_SHELL names the session's shell when it is not XP's: win7,
+- * reactos or win2k (in any case). win4wine_shell() gives it, or
++ * reactos, win2k or win81 (in any case). win4wine_shell() gives it, or
+  * WIN4WINE_SHELL_NONE without the opt-in.
+  */
+ 
+@@ -22,6 +22,7 @@ enum win4wine_shell
+     WIN4WINE_SHELL_WIN7,
+     WIN4WINE_SHELL_REACTOS,
+     WIN4WINE_SHELL_WIN2K,
++    WIN4WINE_SHELL_WIN81,
+     WIN4WINE_SHELL_OTHER,
+ };
+ 
+@@ -29,7 +30,8 @@ enum win4wine_shell
+ #define WIN4WINE_SHELL_KIND(name, len) \
+     (win4wine_shell_name_is( (name), (len), "win7" ) ? WIN4WINE_SHELL_WIN7 : \
+      win4wine_shell_name_is( (name), (len), "reactos" ) ? WIN4WINE_SHELL_REACTOS : \
+-     win4wine_shell_name_is( (name), (len), "win2k" ) ? WIN4WINE_SHELL_WIN2K : WIN4WINE_SHELL_OTHER)
++     win4wine_shell_name_is( (name), (len), "win2k" ) ? WIN4WINE_SHELL_WIN2K : \
++     win4wine_shell_name_is( (name), (len), "win81" ) ? WIN4WINE_SHELL_WIN81 : WIN4WINE_SHELL_OTHER)
+ 
+ #ifdef WINE_UNIX_LIB
+ 

@@ -1,0 +1,41 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] server: keep stored DACLs for the Windows 8.1 shell
+
+Purpose: Windows 8.1's shell32 showed "The Recycle Bin on C:\ is
+corrupted. Do you want to empty the Recycle Bin for this drive?" when
+its explorer started.
+Windows behavior: like Windows 7's (0121), 8.1's shell32 compares the
+DACL of C:\$RECYCLE.BIN\<SID> with the one it gave the folder.
+Wine before: 0121 keeps the DACL in user.wine.dacl only for the XP,
+Windows 7 and Windows 2000 shells, so with WIN4WINE_SHELL=win81 the
+server returned the DACL made from the Unix mode and the check failed.
+Change: WIN4WINE_SHELL=win81 also keeps and returns stored DACLs.
+Evidence: with the old bin folder moved aside, 8.1's explorer recreated
+C:\$RECYCLE.BIN\S-1-5-21-0-0-0-1000 with desktop.ini; both folders carry
+user.wine.dacl, and the dialog no longer opens (window list of the
+probe run has the taskbar and desktop windows only).
+Scope: only the Windows 8.1 shell session.
+---
+ server/fd.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/server/fd.c b/server/fd.c
+index 647a9e8..4dc3f81 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -2506,12 +2506,14 @@ static int xattr_fremove( int filedes, const char *name )
+ /* With XP's, Windows 2000's and Windows 7's shells, the DACL given to a file or
+  * directory is kept in an extended attribute and returned instead of the one
+  * made from the Unix mode: their shell32 checks the DACL of the recycle bin
++ * (Windows 8.1's shell32 too, with WIN4WINE_SHELL=win81)
+  * folders it creates. */
+ static int stored_dacl_enabled(void)
+ {
+     enum win4wine_shell shell = win4wine_shell();
+ 
+-    return shell == WIN4WINE_SHELL_XP || shell == WIN4WINE_SHELL_WIN7 || shell == WIN4WINE_SHELL_WIN2K;
++    return shell == WIN4WINE_SHELL_XP || shell == WIN4WINE_SHELL_WIN7 || shell == WIN4WINE_SHELL_WIN2K ||
++           shell == WIN4WINE_SHELL_WIN81;
+ }
+ 
+ /* Written by store_dacl under the new rules: the lists written before them are judged by the old rules

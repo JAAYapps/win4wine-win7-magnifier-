@@ -1,0 +1,164 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] shcore: shared memory blocks (SHAllocShared and its set)
+
+Purpose: Windows 8.1's explorer.exe, run with Windows 8.1's shell DLLs,
+stopped at start on "Unimplemented function shcore.dll.SHAllocShared".
+Windows behavior: from Windows 8 on, shcore.dll holds the shared memory
+block functions, ordinals 181 to 187; Windows 8.1's shlwapi.dll imports
+all seven from shcore and its explorer.exe imports 183, 184, 186 and
+187 by ordinal. A block is a file mapping whose first DWORD is the
+data's size; the pointer callers get starts after it.
+Wine before: shcore had all seven as stubs; Wine's shlwapi has
+SHMapHandle, SHAllocShared, SHLockShared, SHUnlockShared and
+SHFreeShared (ordinals 7 to 11).
+Change: shcore implements 181 SHMapHandle, 182 SHAllocShared,
+183 SHLockSharedEx, 184 SHLockShared, 186 SHUnlockShared and
+187 SHFreeShared the way Wine's shlwapi does. SHLockSharedEx takes a
+third argument, whether the view may be written; its signature is
+ReactOS's, not checked against Windows. The mapping is created with
+PAGE_READWRITE (shlwapi passes FILE_MAP_READ, which has the same value).
+185 SHGetSizeShared stays a stub: its signature is not known.
+Evidence: with this shcore, Windows 8.1's explorer.exe gets past
+SHAllocShared and stops later in uxtheme.
+Scope: shcore's ordinals 181 to 184, 186 and 187; Wine's shlwapi is
+unchanged.
+---
+ dlls/shcore/main.c      | 103 ++++++++++++++++++++++++++++++++++++++++++++++++
+ dlls/shcore/shcore.spec |  12 +++---
+ 2 files changed, 109 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/shcore/main.c b/dlls/shcore/main.c
+index c4dd378..f809ff9 100644
+--- a/dlls/shcore/main.c
++++ b/dlls/shcore/main.c
+@@ -2640,3 +2640,106 @@ LSTATUS WINAPI SHRegSetValue(HKEY hkey, const WCHAR *subkey, const WCHAR *value,
+     TRACE("%p, %s, %s, %#lx, %lu, %p, %lu\n", hkey, debugstr_w(subkey), debugstr_w(value), flags, type, data, size);
+     return RegSetKeyValueW(hkey, subkey, value, type, data, size);
+ }
++
++/* Shared memory blocks (ordinals 181-187). Windows 8.1's shlwapi.dll and
++ * explorer.exe take these from shcore. A block is a file mapping whose
++ * first DWORD holds the data's size; callers see the data after it. */
++
++/*************************************************************************
++ * SHMapHandle        [SHCORE.181]
++ */
++HANDLE WINAPI SHMapHandle(HANDLE handle, DWORD src_pid, DWORD dst_pid, DWORD access, DWORD options)
++{
++    DWORD my_pid = GetCurrentProcessId();
++    HANDLE src, dst, ret = NULL;
++
++    TRACE("%p, %lu, %lu, %#lx, %#lx\n", handle, src_pid, dst_pid, access, options);
++
++    if (!handle) return NULL;
++
++    dst = dst_pid == my_pid ? GetCurrentProcess() : OpenProcess(PROCESS_DUP_HANDLE, FALSE, dst_pid);
++    if (!dst) return NULL;
++
++    src = src_pid == my_pid ? GetCurrentProcess() : OpenProcess(PROCESS_DUP_HANDLE, FALSE, src_pid);
++    if (src)
++    {
++        if (!DuplicateHandle(src, handle, dst, &ret, access, FALSE, options | DUPLICATE_SAME_ACCESS))
++            ret = NULL;
++        if (src_pid != my_pid) CloseHandle(src);
++    }
++    if (dst_pid != my_pid) CloseHandle(dst);
++    return ret;
++}
++
++/*************************************************************************
++ * SHAllocShared        [SHCORE.182]
++ */
++HANDLE WINAPI SHAllocShared(const void *data, DWORD size, DWORD pid)
++{
++    HANDLE map, ret = NULL;
++    DWORD *view;
++
++    TRACE("%p, %lu, %lu\n", data, size, pid);
++
++    map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, size + sizeof(DWORD), NULL);
++    if (!map) return NULL;
++
++    if ((view = MapViewOfFile(map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0)))
++    {
++        view[0] = size;
++        if (data) memcpy(view + 1, data, size);
++        UnmapViewOfFile(view);
++        ret = SHMapHandle(map, GetCurrentProcessId(), pid, FILE_MAP_ALL_ACCESS, DUPLICATE_SAME_ACCESS);
++    }
++    CloseHandle(map);
++    return ret;
++}
++
++/*************************************************************************
++ * SHLockSharedEx        [SHCORE.183]
++ */
++void * WINAPI SHLockSharedEx(HANDLE handle, DWORD pid, BOOL write)
++{
++    HANDLE dup;
++    DWORD *view;
++
++    TRACE("%p, %lu, %d\n", handle, pid, write);
++
++    dup = SHMapHandle(handle, pid, GetCurrentProcessId(), FILE_MAP_ALL_ACCESS, 0);
++    if (!dup) return NULL;
++    view = MapViewOfFile(dup, write ? FILE_MAP_READ | FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, 0);
++    CloseHandle(dup);
++    return view ? view + 1 : NULL;
++}
++
++/*************************************************************************
++ * SHLockShared        [SHCORE.184]
++ */
++void * WINAPI SHLockShared(HANDLE handle, DWORD pid)
++{
++    return SHLockSharedEx(handle, pid, TRUE);
++}
++
++/*************************************************************************
++ * SHUnlockShared        [SHCORE.186]
++ */
++BOOL WINAPI SHUnlockShared(void *data)
++{
++    TRACE("%p\n", data);
++    if (!data) return FALSE;
++    return UnmapViewOfFile((DWORD *)data - 1);
++}
++
++/*************************************************************************
++ * SHFreeShared        [SHCORE.187]
++ */
++BOOL WINAPI SHFreeShared(HANDLE handle, DWORD pid)
++{
++    HANDLE local;
++
++    TRACE("%p, %lu\n", handle, pid);
++
++    if (!handle) return TRUE;
++    local = SHMapHandle(handle, pid, GetCurrentProcessId(), FILE_MAP_ALL_ACCESS, DUPLICATE_CLOSE_SOURCE);
++    return CloseHandle(local);
++}
+diff --git a/dlls/shcore/shcore.spec b/dlls/shcore/shcore.spec
+index 9b6628c..9f613fc 100644
+--- a/dlls/shcore/shcore.spec
++++ b/dlls/shcore/shcore.spec
+@@ -142,13 +142,13 @@
+ 173 stub -noname PathBuildRootA
+ 174 stub -noname DriveType
+ 175 stub -noname IsNetDrive
+-181 stub -noname SHMapHandle
+-182 stub -noname SHAllocShared
+-183 stub -noname SHLockSharedEx
+-184 stub -noname SHLockShared
++181 stdcall -noname SHMapHandle(long long long long long)
++182 stdcall -noname SHAllocShared(ptr long long)
++183 stdcall -noname SHLockSharedEx(long long long)
++184 stdcall -noname SHLockShared(long long)
+ 185 stub -noname SHGetSizeShared
+-186 stub -noname SHUnlockShared
+-187 stub -noname SHFreeShared
++186 stdcall -noname SHUnlockShared(ptr)
++187 stdcall -noname SHFreeShared(long long)
+ 188 stub -noname SHCreateWorkerWindowW
+ 189 stub -noname SHCreateOplockProvider
+ 190 stub -noname SHWindowsPolicy

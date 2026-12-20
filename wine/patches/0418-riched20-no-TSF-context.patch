@@ -1,0 +1,34 @@
+From: win4wine
+Subject: [PATCH] riched20: Report no TSF context for EM_GETOLEINTERFACE 'CTF'.
+
+Windows 8.1's twinui sends EM_GETOLEINTERFACE with wParam 'CTF'
+(0x435446, decimal 4412486) to its search box's rich edit, then asks
+the answer for ITfSource (both seen arriving in Wine's riched20). Wine
+returned its IRichEditOle, the QueryInterface failed, and twinui ended
+explorer. Wine's rich edit has no TSF text store yet, so answer 'CTF'
+with no context; with that answer explorer keeps running. Other wParam
+values are left as before.
+---
+ dlls/riched20/editor.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/dlls/riched20/editor.c b/dlls/riched20/editor.c
+index 18bba39..228a536 100644
+--- a/dlls/riched20/editor.c
++++ b/dlls/riched20/editor.c
+@@ -4268,6 +4268,15 @@ LRESULT editor_handle_message( ME_TextEditor *editor, UINT msg, WPARAM wParam,
+     return 0;
+   }
+   case EM_GETOLEINTERFACE:
++    /* Undocumented: Windows 8.1's twinui asks with wParam 'CTF' for the
++     * Text Services Framework context. Wine's rich edit has no TSF text
++     * store, so it reports that there is no context. */
++    if (wParam == 0x435446)
++    {
++      FIXME( "no TSF context for wParam %#Ix\n", wParam );
++      if (lParam) *(IUnknown **)lParam = NULL;
++      return 0;
++    }
+     IRichEditOle_AddRef( editor->richole );
+     *(IRichEditOle **)lParam = editor->richole;
+     return 1;

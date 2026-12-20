@@ -1,0 +1,69 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] ntdll: Add RtlUnhandledExceptionFilter and RtlUnhandledExceptionFilter2
+
+Purpose: Windows 8.1's Local Session Manager (lsm.dll) calls
+RtlUnhandledExceptionFilter from its exception filters. Every exception
+in lsm, including Wine's own "unimplemented function" exception, ended
+in a second abort on this missing export, which hid the first one.
+Windows behavior: the filter reports an exception nobody handled and
+lets the search for a handler continue.
+Wine before: both exports were commented out in ntdll.spec.
+Change: RtlUnhandledExceptionFilter2 prints the exception code and
+address with ERR and returns EXCEPTION_CONTINUE_SEARCH;
+RtlUnhandledExceptionFilter calls it with flags 0.
+Not verified against Windows (chosen here): the return value, and that
+the second argument is a flags value; Windows' special handling of
+STATUS_POSSIBLE_DEADLOCK and its debugger prompt are not done.
+---
+ dlls/ntdll/exception.c | 22 ++++++++++++++++++++++
+ dlls/ntdll/ntdll.spec  |  4 ++--
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/exception.c b/dlls/ntdll/exception.c
+index 6917810..286ed14 100644
+--- a/dlls/ntdll/exception.c
++++ b/dlls/ntdll/exception.c
+@@ -397,6 +397,28 @@ LONG WINAPI call_unhandled_exception_filter( PEXCEPTION_POINTERS eptr )
+     return unhandled_exception_filter( eptr );
+ }
+ 
++/*******************************************************************
++ *         RtlUnhandledExceptionFilter2   (NTDLL.@)
++ *
++ * Reports the exception and lets the search for a handler go on, so the
++ * process's own unhandled exception filter sees it.
++ */
++LONG WINAPI RtlUnhandledExceptionFilter2( EXCEPTION_POINTERS *ptrs, ULONG flags )
++{
++    EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
++
++    ERR( "unhandled exception %#lx at %p, flags %#lx\n", rec->ExceptionCode, rec->ExceptionAddress, flags );
++    return EXCEPTION_CONTINUE_SEARCH;
++}
++
++/*******************************************************************
++ *         RtlUnhandledExceptionFilter   (NTDLL.@)
++ */
++LONG WINAPI RtlUnhandledExceptionFilter( EXCEPTION_POINTERS *ptrs )
++{
++    return RtlUnhandledExceptionFilter2( ptrs, 0 );
++}
++
+ /*******************************************************************
+  *         call_unhandled_exception_handler
+  */
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index b76d281..01e03e7 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1138,8 +1138,8 @@
+ @ stdcall RtlUTF8ToUnicodeN(ptr long ptr ptr long)
+ @ stdcall -fastcall -arch=i386 -norelay RtlUlongByteSwap(long)
+ @ stdcall -fastcall -arch=i386 -norelay RtlUlonglongByteSwap(int64)
+-# @ stub RtlUnhandledExceptionFilter2
+-# @ stub RtlUnhandledExceptionFilter
++@ stdcall RtlUnhandledExceptionFilter2(ptr long)
++@ stdcall RtlUnhandledExceptionFilter(ptr)
+ @ stdcall RtlUnicodeStringToAnsiSize(ptr)
+ @ stdcall RtlUnicodeStringToAnsiString(ptr ptr long)
+ @ stub RtlUnicodeStringToCountedOemString

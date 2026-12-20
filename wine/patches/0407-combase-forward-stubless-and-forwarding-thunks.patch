@@ -1,0 +1,238 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] combase: Forward ObjectStublessClient and NdrProxyForwardingFunction to rpcrt4
+
+Purpose: Windows 8.1's actxprxy.dll (the proxy/stub DLL for 1,959
+shell interfaces, among them IFrameworkInputPane, which twinui.appcore
+marshals while the immersive shell starts) imports
+ObjectStublessClient3-32 and NdrProxyForwardingFunction3-32 from
+combase by ordinal (ordinals 2-60) and puts them straight into its
+proxy vtables. Every call through such a proxy landed on a combase stub.
+Windows behavior: 8.1's combase exports ObjectStublessClient3-32 as
+ordinals 2-31, NdrProxyForwardingFunction3-32 as ordinals 32-61 and
+NdrOleInitializeExtension as ordinal 62 (ordinal 1 has no name). Each takes the method
+number and either runs the stubless client call for that method or
+forwards the call to the object the delegating stub holds. Windows'
+rpcrt4 does not export them.
+Wine before: combase listed all 60 as stubs, with ordinals assigned by
+position (1-60), one lower than 8.1's, so an import by ordinal reached
+the wrong method number. rpcrt4 already had working
+thunks for methods 3-1023 under the same names (dlls/rpcrt4/thunks.c),
+used only to fill -1 and NULL slots in proxy tables, and not exported.
+Change: rpcrt4 exports its thunks 3-32 with -private, so they stay out
+of the import library, and combase forwards its 60 entries to them under 8.1's ordinals;
+NdrOleInitializeExtension (still a stub) gets 8.1's ordinal 62.
+Both are -norelay: the stubless thunks pass the method number in a
+register (r10 on x86_64) that a relay wrapper would overwrite.
+---
+ dlls/combase/combase.spec | 122 +++++++++++++++++++++++-----------------------
+ dlls/rpcrt4/rpcrt4.spec   |  60 +++++++++++++++++++++++
+ 2 files changed, 121 insertions(+), 61 deletions(-)
+
+diff --git a/dlls/combase/combase.spec b/dlls/combase/combase.spec
+index 85c4e1d..82f042f 100644
+--- a/dlls/combase/combase.spec
++++ b/dlls/combase/combase.spec
+@@ -1,64 +1,64 @@
+-@ stub ObjectStublessClient3
+-@ stub ObjectStublessClient4
+-@ stub ObjectStublessClient5
+-@ stub ObjectStublessClient6
+-@ stub ObjectStublessClient7
+-@ stub ObjectStublessClient8
+-@ stub ObjectStublessClient9
+-@ stub ObjectStublessClient10
+-@ stub ObjectStublessClient11
+-@ stub ObjectStublessClient12
+-@ stub ObjectStublessClient13
+-@ stub ObjectStublessClient14
+-@ stub ObjectStublessClient15
+-@ stub ObjectStublessClient16
+-@ stub ObjectStublessClient17
+-@ stub ObjectStublessClient18
+-@ stub ObjectStublessClient19
+-@ stub ObjectStublessClient20
+-@ stub ObjectStublessClient21
+-@ stub ObjectStublessClient22
+-@ stub ObjectStublessClient23
+-@ stub ObjectStublessClient24
+-@ stub ObjectStublessClient25
+-@ stub ObjectStublessClient26
+-@ stub ObjectStublessClient27
+-@ stub ObjectStublessClient28
+-@ stub ObjectStublessClient29
+-@ stub ObjectStublessClient30
+-@ stub ObjectStublessClient31
+-@ stub ObjectStublessClient32
+-@ stub NdrProxyForwardingFunction3
+-@ stub NdrProxyForwardingFunction4
+-@ stub NdrProxyForwardingFunction5
+-@ stub NdrProxyForwardingFunction6
+-@ stub NdrProxyForwardingFunction7
+-@ stub NdrProxyForwardingFunction8
+-@ stub NdrProxyForwardingFunction9
+-@ stub NdrProxyForwardingFunction10
+-@ stub NdrProxyForwardingFunction11
+-@ stub NdrProxyForwardingFunction12
+-@ stub NdrProxyForwardingFunction13
+-@ stub NdrProxyForwardingFunction14
+-@ stub NdrProxyForwardingFunction15
+-@ stub NdrProxyForwardingFunction16
+-@ stub NdrProxyForwardingFunction17
+-@ stub NdrProxyForwardingFunction18
+-@ stub NdrProxyForwardingFunction19
+-@ stub NdrProxyForwardingFunction20
+-@ stub NdrProxyForwardingFunction21
+-@ stub NdrProxyForwardingFunction22
+-@ stub NdrProxyForwardingFunction23
+-@ stub NdrProxyForwardingFunction24
+-@ stub NdrProxyForwardingFunction25
+-@ stub NdrProxyForwardingFunction26
+-@ stub NdrProxyForwardingFunction27
+-@ stub NdrProxyForwardingFunction28
+-@ stub NdrProxyForwardingFunction29
+-@ stub NdrProxyForwardingFunction30
+-@ stub NdrProxyForwardingFunction31
+-@ stub NdrProxyForwardingFunction32
+-@ stub NdrOleInitializeExtension
++2 cdecl -norelay ObjectStublessClient3() rpcrt4.ObjectStublessClient3
++3 cdecl -norelay ObjectStublessClient4() rpcrt4.ObjectStublessClient4
++4 cdecl -norelay ObjectStublessClient5() rpcrt4.ObjectStublessClient5
++5 cdecl -norelay ObjectStublessClient6() rpcrt4.ObjectStublessClient6
++6 cdecl -norelay ObjectStublessClient7() rpcrt4.ObjectStublessClient7
++7 cdecl -norelay ObjectStublessClient8() rpcrt4.ObjectStublessClient8
++8 cdecl -norelay ObjectStublessClient9() rpcrt4.ObjectStublessClient9
++9 cdecl -norelay ObjectStublessClient10() rpcrt4.ObjectStublessClient10
++10 cdecl -norelay ObjectStublessClient11() rpcrt4.ObjectStublessClient11
++11 cdecl -norelay ObjectStublessClient12() rpcrt4.ObjectStublessClient12
++12 cdecl -norelay ObjectStublessClient13() rpcrt4.ObjectStublessClient13
++13 cdecl -norelay ObjectStublessClient14() rpcrt4.ObjectStublessClient14
++14 cdecl -norelay ObjectStublessClient15() rpcrt4.ObjectStublessClient15
++15 cdecl -norelay ObjectStublessClient16() rpcrt4.ObjectStublessClient16
++16 cdecl -norelay ObjectStublessClient17() rpcrt4.ObjectStublessClient17
++17 cdecl -norelay ObjectStublessClient18() rpcrt4.ObjectStublessClient18
++18 cdecl -norelay ObjectStublessClient19() rpcrt4.ObjectStublessClient19
++19 cdecl -norelay ObjectStublessClient20() rpcrt4.ObjectStublessClient20
++20 cdecl -norelay ObjectStublessClient21() rpcrt4.ObjectStublessClient21
++21 cdecl -norelay ObjectStublessClient22() rpcrt4.ObjectStublessClient22
++22 cdecl -norelay ObjectStublessClient23() rpcrt4.ObjectStublessClient23
++23 cdecl -norelay ObjectStublessClient24() rpcrt4.ObjectStublessClient24
++24 cdecl -norelay ObjectStublessClient25() rpcrt4.ObjectStublessClient25
++25 cdecl -norelay ObjectStublessClient26() rpcrt4.ObjectStublessClient26
++26 cdecl -norelay ObjectStublessClient27() rpcrt4.ObjectStublessClient27
++27 cdecl -norelay ObjectStublessClient28() rpcrt4.ObjectStublessClient28
++28 cdecl -norelay ObjectStublessClient29() rpcrt4.ObjectStublessClient29
++29 cdecl -norelay ObjectStublessClient30() rpcrt4.ObjectStublessClient30
++30 cdecl -norelay ObjectStublessClient31() rpcrt4.ObjectStublessClient31
++31 cdecl -norelay ObjectStublessClient32() rpcrt4.ObjectStublessClient32
++32 cdecl -norelay NdrProxyForwardingFunction3() rpcrt4.NdrProxyForwardingFunction3
++33 cdecl -norelay NdrProxyForwardingFunction4() rpcrt4.NdrProxyForwardingFunction4
++34 cdecl -norelay NdrProxyForwardingFunction5() rpcrt4.NdrProxyForwardingFunction5
++35 cdecl -norelay NdrProxyForwardingFunction6() rpcrt4.NdrProxyForwardingFunction6
++36 cdecl -norelay NdrProxyForwardingFunction7() rpcrt4.NdrProxyForwardingFunction7
++37 cdecl -norelay NdrProxyForwardingFunction8() rpcrt4.NdrProxyForwardingFunction8
++38 cdecl -norelay NdrProxyForwardingFunction9() rpcrt4.NdrProxyForwardingFunction9
++39 cdecl -norelay NdrProxyForwardingFunction10() rpcrt4.NdrProxyForwardingFunction10
++40 cdecl -norelay NdrProxyForwardingFunction11() rpcrt4.NdrProxyForwardingFunction11
++41 cdecl -norelay NdrProxyForwardingFunction12() rpcrt4.NdrProxyForwardingFunction12
++42 cdecl -norelay NdrProxyForwardingFunction13() rpcrt4.NdrProxyForwardingFunction13
++43 cdecl -norelay NdrProxyForwardingFunction14() rpcrt4.NdrProxyForwardingFunction14
++44 cdecl -norelay NdrProxyForwardingFunction15() rpcrt4.NdrProxyForwardingFunction15
++45 cdecl -norelay NdrProxyForwardingFunction16() rpcrt4.NdrProxyForwardingFunction16
++46 cdecl -norelay NdrProxyForwardingFunction17() rpcrt4.NdrProxyForwardingFunction17
++47 cdecl -norelay NdrProxyForwardingFunction18() rpcrt4.NdrProxyForwardingFunction18
++48 cdecl -norelay NdrProxyForwardingFunction19() rpcrt4.NdrProxyForwardingFunction19
++49 cdecl -norelay NdrProxyForwardingFunction20() rpcrt4.NdrProxyForwardingFunction20
++50 cdecl -norelay NdrProxyForwardingFunction21() rpcrt4.NdrProxyForwardingFunction21
++51 cdecl -norelay NdrProxyForwardingFunction22() rpcrt4.NdrProxyForwardingFunction22
++52 cdecl -norelay NdrProxyForwardingFunction23() rpcrt4.NdrProxyForwardingFunction23
++53 cdecl -norelay NdrProxyForwardingFunction24() rpcrt4.NdrProxyForwardingFunction24
++54 cdecl -norelay NdrProxyForwardingFunction25() rpcrt4.NdrProxyForwardingFunction25
++55 cdecl -norelay NdrProxyForwardingFunction26() rpcrt4.NdrProxyForwardingFunction26
++56 cdecl -norelay NdrProxyForwardingFunction27() rpcrt4.NdrProxyForwardingFunction27
++57 cdecl -norelay NdrProxyForwardingFunction28() rpcrt4.NdrProxyForwardingFunction28
++58 cdecl -norelay NdrProxyForwardingFunction29() rpcrt4.NdrProxyForwardingFunction29
++59 cdecl -norelay NdrProxyForwardingFunction30() rpcrt4.NdrProxyForwardingFunction30
++60 cdecl -norelay NdrProxyForwardingFunction31() rpcrt4.NdrProxyForwardingFunction31
++61 cdecl -norelay NdrProxyForwardingFunction32() rpcrt4.NdrProxyForwardingFunction32
++62 stub NdrOleInitializeExtension
+ @ stdcall RoFailFastWithErrorContextInternal2(long long ptr)
+ @ stub RoFailFastWithErrorContextInternal
+ @ stub UpdateProcessTracing
+diff --git a/dlls/rpcrt4/rpcrt4.spec b/dlls/rpcrt4/rpcrt4.spec
+index 84c6ab3..6cb0949 100644
+--- a/dlls/rpcrt4/rpcrt4.spec
++++ b/dlls/rpcrt4/rpcrt4.spec
+@@ -260,6 +260,36 @@
+ @ stdcall NdrPointerMemorySize(ptr ptr)
+ @ stdcall NdrPointerUnmarshall(ptr ptr ptr long)
+ @ stdcall NdrProxyErrorHandler(long)
++@ cdecl -norelay -private NdrProxyForwardingFunction3()
++@ cdecl -norelay -private NdrProxyForwardingFunction4()
++@ cdecl -norelay -private NdrProxyForwardingFunction5()
++@ cdecl -norelay -private NdrProxyForwardingFunction6()
++@ cdecl -norelay -private NdrProxyForwardingFunction7()
++@ cdecl -norelay -private NdrProxyForwardingFunction8()
++@ cdecl -norelay -private NdrProxyForwardingFunction9()
++@ cdecl -norelay -private NdrProxyForwardingFunction10()
++@ cdecl -norelay -private NdrProxyForwardingFunction11()
++@ cdecl -norelay -private NdrProxyForwardingFunction12()
++@ cdecl -norelay -private NdrProxyForwardingFunction13()
++@ cdecl -norelay -private NdrProxyForwardingFunction14()
++@ cdecl -norelay -private NdrProxyForwardingFunction15()
++@ cdecl -norelay -private NdrProxyForwardingFunction16()
++@ cdecl -norelay -private NdrProxyForwardingFunction17()
++@ cdecl -norelay -private NdrProxyForwardingFunction18()
++@ cdecl -norelay -private NdrProxyForwardingFunction19()
++@ cdecl -norelay -private NdrProxyForwardingFunction20()
++@ cdecl -norelay -private NdrProxyForwardingFunction21()
++@ cdecl -norelay -private NdrProxyForwardingFunction22()
++@ cdecl -norelay -private NdrProxyForwardingFunction23()
++@ cdecl -norelay -private NdrProxyForwardingFunction24()
++@ cdecl -norelay -private NdrProxyForwardingFunction25()
++@ cdecl -norelay -private NdrProxyForwardingFunction26()
++@ cdecl -norelay -private NdrProxyForwardingFunction27()
++@ cdecl -norelay -private NdrProxyForwardingFunction28()
++@ cdecl -norelay -private NdrProxyForwardingFunction29()
++@ cdecl -norelay -private NdrProxyForwardingFunction30()
++@ cdecl -norelay -private NdrProxyForwardingFunction31()
++@ cdecl -norelay -private NdrProxyForwardingFunction32()
+ @ stdcall NdrProxyFreeBuffer(ptr ptr)
+ @ stdcall NdrProxyGetBuffer(ptr ptr)
+ @ stdcall NdrProxyInitialize(ptr ptr ptr ptr long)
+@@ -334,6 +364,36 @@
+ @ stub NdrpReleaseTypeGenCookie
+ @ stub NdrpSetRpcSsDefaults
+ @ stub NdrpVarVtOfTypeDesc
++@ cdecl -norelay -private ObjectStublessClient3()
++@ cdecl -norelay -private ObjectStublessClient4()
++@ cdecl -norelay -private ObjectStublessClient5()
++@ cdecl -norelay -private ObjectStublessClient6()
++@ cdecl -norelay -private ObjectStublessClient7()
++@ cdecl -norelay -private ObjectStublessClient8()
++@ cdecl -norelay -private ObjectStublessClient9()
++@ cdecl -norelay -private ObjectStublessClient10()
++@ cdecl -norelay -private ObjectStublessClient11()
++@ cdecl -norelay -private ObjectStublessClient12()
++@ cdecl -norelay -private ObjectStublessClient13()
++@ cdecl -norelay -private ObjectStublessClient14()
++@ cdecl -norelay -private ObjectStublessClient15()
++@ cdecl -norelay -private ObjectStublessClient16()
++@ cdecl -norelay -private ObjectStublessClient17()
++@ cdecl -norelay -private ObjectStublessClient18()
++@ cdecl -norelay -private ObjectStublessClient19()
++@ cdecl -norelay -private ObjectStublessClient20()
++@ cdecl -norelay -private ObjectStublessClient21()
++@ cdecl -norelay -private ObjectStublessClient22()
++@ cdecl -norelay -private ObjectStublessClient23()
++@ cdecl -norelay -private ObjectStublessClient24()
++@ cdecl -norelay -private ObjectStublessClient25()
++@ cdecl -norelay -private ObjectStublessClient26()
++@ cdecl -norelay -private ObjectStublessClient27()
++@ cdecl -norelay -private ObjectStublessClient28()
++@ cdecl -norelay -private ObjectStublessClient29()
++@ cdecl -norelay -private ObjectStublessClient30()
++@ cdecl -norelay -private ObjectStublessClient31()
++@ cdecl -norelay -private ObjectStublessClient32()
+ @ stdcall RpcAbortAsyncCall(ptr long) RpcAsyncAbortCall
+ @ stdcall RpcAsyncAbortCall(ptr long)
+ @ stdcall RpcAsyncCancelCall(ptr long)

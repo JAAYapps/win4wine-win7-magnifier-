@@ -1,0 +1,171 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] ntdll: RtlCopySecurityDescriptor returns a newly allocated copy
+
+Purpose: Windows 8.1's Local Session Manager (lsm.dll) copies the
+console's security descriptor (Terminal Server\WinStations,
+ConsoleSecurity) with RtlCopySecurityDescriptor(source, &copy) and then
+uses the copy. Wine wrote the descriptor over lsm's pointer variable,
+whose first 8 bytes became a pointer (0x9C80140001) that crashed the
+service in IsValidSecurityDescriptor.
+Windows behavior: documented in ntifs.h as
+RtlCopySecurityDescriptor(InputSecurityDescriptor,
+*OutputSecurityDescriptor): the copy is allocated and returned through
+the second argument.
+Wine before: the second argument was taken as a caller-supplied buffer
+of the right size; nothing in Wine calls the function.
+Change: allocate RtlLengthSecurityDescriptor(source) bytes from the
+process heap and return them through the second argument; a
+self-relative source is copied as is, an absolute one keeps its format
+with owner, group, SACL and DACL placed after the header in the same
+block. The prototype in winternl.h becomes PSECURITY_DESCRIPTOR*.
+Not verified against Windows (chosen here): the copy comes from the
+process heap (to be freed with RtlFreeHeap) and an absolute source stays
+absolute.
+---
+ dlls/ntdll/sec.c   | 97 ++++++++++++++++++++----------------------------------
+ include/winternl.h |  2 +-
+ 2 files changed, 37 insertions(+), 62 deletions(-)
+
+diff --git a/dlls/ntdll/sec.c b/dlls/ntdll/sec.c
+index f254363..6aa06bb 100644
+--- a/dlls/ntdll/sec.c
++++ b/dlls/ntdll/sec.c
+@@ -449,89 +449,64 @@ NTSTATUS WINAPI RtlCreateSecurityDescriptor(
+ /**************************************************************************
+  * RtlCopySecurityDescriptor            [NTDLL.@]
+  *
+- * Copies an absolute or self-relative SECURITY_DESCRIPTOR.
++ * Copies an absolute or self-relative SECURITY_DESCRIPTOR into one new
++ * block from the process heap, in the same format; the caller frees it
++ * with RtlFreeHeap.
+  *
+  * PARAMS
+- *  pSourceSD      [O] SD to copy from.
+- *  pDestinationSD [I] Destination SD.
++ *  src [I] SD to copy from.
++ *  dst [O] Receives the copy.
+  *
+  * RETURNS
+  *  Success: STATUS_SUCCESS.
+- *  Failure: STATUS_UNKNOWN_REVISION if rev is incorrect.
++ *  Failure: STATUS_UNKNOWN_REVISION if the revision is incorrect,
++ *           STATUS_NO_MEMORY if the copy cannot be allocated.
+  */
+-NTSTATUS WINAPI RtlCopySecurityDescriptor(PSECURITY_DESCRIPTOR pSourceSD, PSECURITY_DESCRIPTOR pDestinationSD)
++NTSTATUS WINAPI RtlCopySecurityDescriptor( PSECURITY_DESCRIPTOR src, PSECURITY_DESCRIPTOR *dst )
+ {
+-    PSID Owner, Group;
+-    PACL Dacl, Sacl;
+-    DWORD length;
++    ULONG length;
+ 
+-    if (((SECURITY_DESCRIPTOR *)pSourceSD)->Control & SE_SELF_RELATIVE)
+-    {
+-        SECURITY_DESCRIPTOR_RELATIVE *src = pSourceSD;
+-        SECURITY_DESCRIPTOR_RELATIVE *dst = pDestinationSD;
++    TRACE( "%p %p\n", src, dst );
+ 
+-        if (src->Revision != SECURITY_DESCRIPTOR_REVISION)
+-            return STATUS_UNKNOWN_REVISION;
++    if (((SECURITY_DESCRIPTOR *)src)->Revision != SECURITY_DESCRIPTOR_REVISION)
++        return STATUS_UNKNOWN_REVISION;
+ 
+-        *dst = *src;
+-        if (src->Owner)
+-        {
+-            Owner = (PSID)SELF_RELATIVE_FIELD( src, Owner );
+-            length = RtlLengthSid( Owner );
+-            RtlCopySid(length, SELF_RELATIVE_FIELD( dst, Owner ), Owner);
+-        }
+-        if (src->Group)
+-        {
+-            Group = (PSID)SELF_RELATIVE_FIELD( src, Group );
+-            length = RtlLengthSid( Group );
+-            RtlCopySid(length, SELF_RELATIVE_FIELD( dst, Group ), Group);
+-        }
+-        if ((src->Control & SE_SACL_PRESENT) && src->Sacl)
+-        {
+-            Sacl = (PACL)SELF_RELATIVE_FIELD( src, Sacl );
+-            copy_acl(Sacl->AclSize, (PACL)SELF_RELATIVE_FIELD( dst, Sacl ), Sacl);
+-        }
+-        if ((src->Control & SE_DACL_PRESENT) && src->Dacl)
+-        {
+-            Dacl = (PACL)SELF_RELATIVE_FIELD( src, Dacl );
+-            copy_acl(Dacl->AclSize, (PACL)SELF_RELATIVE_FIELD( dst, Dacl ), Dacl);
+-        }
+-    }
++    length = RtlLengthSecurityDescriptor( src );
++    if (!(*dst = RtlAllocateHeap( GetProcessHeap(), 0, length ))) return STATUS_NO_MEMORY;
++
++    if (((SECURITY_DESCRIPTOR *)src)->Control & SE_SELF_RELATIVE)
++        memcpy( *dst, src, length );
+     else
+     {
+-        SECURITY_DESCRIPTOR *src = pSourceSD;
+-        SECURITY_DESCRIPTOR *dst = pDestinationSD;
++        const SECURITY_DESCRIPTOR *from = src;
++        SECURITY_DESCRIPTOR *to = *dst;
++        char *next = (char *)(to + 1);
+ 
+-        if (src->Revision != SECURITY_DESCRIPTOR_REVISION)
+-            return STATUS_UNKNOWN_REVISION;
+-
+-        *dst = *src;
+-        if (src->Owner)
++        *to = *from;
++        if (from->Owner)
+         {
+-            length = RtlLengthSid( src->Owner );
+-            dst->Owner = RtlAllocateHeap(GetProcessHeap(), 0, length);
+-            RtlCopySid(length, dst->Owner, src->Owner);
++            to->Owner = next;
++            RtlCopySid( RtlLengthSid( from->Owner ), to->Owner, from->Owner );
++            next += RtlLengthSid( from->Owner );
+         }
+-        if (src->Group)
++        if (from->Group)
+         {
+-            length = RtlLengthSid( src->Group );
+-            dst->Group = RtlAllocateHeap(GetProcessHeap(), 0, length);
+-            RtlCopySid(length, dst->Group, src->Group);
++            to->Group = next;
++            RtlCopySid( RtlLengthSid( from->Group ), to->Group, from->Group );
++            next += RtlLengthSid( from->Group );
+         }
+-        if (src->Control & SE_SACL_PRESENT)
++        if ((from->Control & SE_SACL_PRESENT) && from->Sacl)
+         {
+-            length = src->Sacl->AclSize;
+-            dst->Sacl = RtlAllocateHeap(GetProcessHeap(), 0, length);
+-            copy_acl(length, dst->Sacl, src->Sacl);
++            to->Sacl = (PACL)next;
++            copy_acl( from->Sacl->AclSize, to->Sacl, from->Sacl );
++            next += from->Sacl->AclSize;
+         }
+-        if (src->Control & SE_DACL_PRESENT)
++        if ((from->Control & SE_DACL_PRESENT) && from->Dacl)
+         {
+-            length = src->Dacl->AclSize;
+-            dst->Dacl = RtlAllocateHeap(GetProcessHeap(), 0, length);
+-            copy_acl(length, dst->Dacl, src->Dacl);
++            to->Dacl = (PACL)next;
++            copy_acl( from->Dacl->AclSize, to->Dacl, from->Dacl );
+         }
+     }
+-
+     return STATUS_SUCCESS;
+ }
+ 
+diff --git a/include/winternl.h b/include/winternl.h
+index dca1fe7..b414fd2 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -4981,7 +4981,7 @@ NTSYSAPI NTSTATUS  WINAPI RtlCopyContext(CONTEXT*,DWORD,CONTEXT*);
+ NTSYSAPI NTSTATUS  WINAPI RtlCopyExtendedContext(CONTEXT_EX*,ULONG,CONTEXT_EX*);
+ NTSYSAPI void      WINAPI RtlCopyLuid(PLUID,const LUID*);
+ NTSYSAPI void      WINAPI RtlCopyLuidAndAttributesArray(ULONG,const LUID_AND_ATTRIBUTES*,PLUID_AND_ATTRIBUTES);
+-NTSYSAPI NTSTATUS  WINAPI RtlCopySecurityDescriptor(PSECURITY_DESCRIPTOR,PSECURITY_DESCRIPTOR);
++NTSYSAPI NTSTATUS  WINAPI RtlCopySecurityDescriptor(PSECURITY_DESCRIPTOR,PSECURITY_DESCRIPTOR*);
+ NTSYSAPI BOOLEAN   WINAPI RtlCopySid(DWORD,PSID,PSID);
+ NTSYSAPI void      WINAPI RtlCopyUnicodeString(UNICODE_STRING*,const UNICODE_STRING*);
+ NTSYSAPI NTSTATUS  WINAPI RtlCreateAcl(PACL,DWORD,DWORD);

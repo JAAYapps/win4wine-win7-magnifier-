@@ -1,0 +1,78 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] rpcrt4: add I_RpcBindingIsClientLocal
+
+Purpose: Windows 8.1's Local Session Manager (lsm.dll) calls
+I_RpcBindingIsClientLocal on every incoming call; Wine had it as a
+stub, so LSM aborted and explorer's
+WinStationRegisterConsoleNotification got fault 0x80000100.
+Windows behavior: returns in *ClientLocal whether the caller of the
+call on that binding (or of the thread's current call when the
+binding is NULL) runs on this machine.
+Change: ncalrpc callers are reported as local (1). Callers over any
+other protocol sequence are reported as not local (0); this part is a
+guess, not checked against Windows.
+Evidence: run 148, LSM went past this call and stopped at the next
+missing function, RpcServerSubscribeForNotification.
+Scope: rpcrt4 only; nothing in Wine called this export before.
+---
+ dlls/rpcrt4/rpc_binding.c | 21 +++++++++++++++++++++
+ dlls/rpcrt4/rpcrt4.spec   |  2 +-
+ include/rpcdcep.h         |  3 +++
+ 3 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/rpcrt4/rpc_binding.c b/dlls/rpcrt4/rpc_binding.c
+index 30d4498..9b88a69 100644
+--- a/dlls/rpcrt4/rpc_binding.c
++++ b/dlls/rpcrt4/rpc_binding.c
+@@ -2156,3 +2156,24 @@ RPC_STATUS WINAPI I_RpcBindingInqLocalClientPID(RPC_BINDING_HANDLE ClientBinding
+ 
+     return connection->ops->inquire_client_pid(connection, ClientPID);
+ }
++
++/***********************************************************************
++ *             I_RpcBindingIsClientLocal (RPCRT4.@)
++ *
++ * Windows 8.1's Local Session Manager asks this of every caller.
++ * A local RPC (ncalrpc) client is always on this machine; other
++ * protocol sequences are reported as not local.
++ */
++RPC_STATUS WINAPI I_RpcBindingIsClientLocal(RPC_BINDING_HANDLE ClientBinding, unsigned int *ClientLocal)
++{
++    RpcBinding *binding;
++
++    TRACE("%p %p\n", ClientBinding, ClientLocal);
++
++    binding = ClientBinding ? ClientBinding : RPCRT4_GetThreadCurrentCallHandle();
++    if (!binding)
++        return RPC_S_NO_CALL_ACTIVE;
++
++    *ClientLocal = binding->Protseq && !strcmp(binding->Protseq, "ncalrpc");
++    return RPC_S_OK;
++}
+diff --git a/dlls/rpcrt4/rpcrt4.spec b/dlls/rpcrt4/rpcrt4.spec
+index 6cb0949..3dca09a 100644
+--- a/dlls/rpcrt4/rpcrt4.spec
++++ b/dlls/rpcrt4/rpcrt4.spec
+@@ -32,7 +32,7 @@
+ @ stub I_RpcBindingInqSecurityContext
+ @ stdcall I_RpcBindingInqTransportType(ptr ptr)
+ @ stub I_RpcBindingInqWireIdForSnego
+-@ stub I_RpcBindingIsClientLocal
++@ stdcall I_RpcBindingIsClientLocal(ptr ptr)
+ # 9x version of I_RpcBindingSetAsync has 3 arguments, not 2
+ @ stdcall I_RpcBindingSetAsync(ptr ptr)
+ @ stub I_RpcBindingToStaticStringBindingW
+diff --git a/include/rpcdcep.h b/include/rpcdcep.h
+index 2eeef97..7baa48c 100644
+--- a/include/rpcdcep.h
++++ b/include/rpcdcep.h
+@@ -227,6 +227,9 @@ RPCRTAPI RPC_STATUS RPC_ENTRY
+ RPCRTAPI RPC_STATUS RPC_ENTRY
+   I_RpcBindingInqTransportType( RPC_BINDING_HANDLE Binding, unsigned int* Type );
+ 
++RPCRTAPI RPC_STATUS RPC_ENTRY
++  I_RpcBindingIsClientLocal( RPC_BINDING_HANDLE Binding, unsigned int *ClientLocal );
++
+ RPCRTAPI LONG RPC_ENTRY I_RpcMapWin32Status(RPC_STATUS);
+ 
+ #ifdef __cplusplus

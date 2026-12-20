@@ -1,0 +1,69 @@
+From: win4wine
+Subject: [PATCH] windowscodecs: Keep the rows read when PNG image data ends early.
+
+Windows 8.1's Start screen decodes the layers of its background pattern
+(imageres.dll RCDATA 22000) from memory, giving each a length of
+width * height * 4 instead of the PNG's own length. For the third layer
+(314 x 532) that is 668192 bytes of a 671608 byte PNG, which cuts the
+last IDAT chunk. Wine decodes all rows in Initialize, so libpng's read
+error made CreateDecoderFromStream fail with
+WINCODEC_ERR_UNKNOWNIMAGEFORMAT and twinui dropped the whole pattern,
+leaving the Start screen black. Windows accepts the stream.
+
+Once the header is read and the row buffer exists, a read error now
+keeps the decoder and the rows decoded so far; the remaining rows are
+left zero (transparent). What Windows puts in those rows is not known.
+---
+ dlls/windowscodecs/libpng.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/windowscodecs/libpng.c b/dlls/windowscodecs/libpng.c
+index e2cf6c3..68474fd 100644
+--- a/dlls/windowscodecs/libpng.c
++++ b/dlls/windowscodecs/libpng.c
+@@ -79,7 +79,8 @@ static HRESULT CDECL png_decoder_initialize(struct decoder *iface, IStream *stre
+     int num_palette;
+     int i;
+     UINT image_size;
+-    png_bytep *row_pointers=NULL;
++    png_bytep * volatile row_pointers = NULL;
++    volatile BOOL reading_rows = FALSE;
+     png_charp cp_name;
+     png_bytep cp_profile;
+     png_uint_32 cp_len;
+@@ -101,6 +102,15 @@ static HRESULT CDECL png_decoder_initialize(struct decoder *iface, IStream *stre
+     /* set up setjmp/longjmp error handling */
+     if (setjmp(png_jmpbuf(png_ptr)))
+     {
++        if (reading_rows)
++        {
++            /* Windows accepts a stream that ends inside the image data:
++             * Windows 8.1's Start screen gives its background pictures a
++             * length of width * height * 4, shorter than some of them.
++             * Keep the rows read so far; the rest stay transparent. */
++            WARN("image data ends early, keeping the rows read so far\n");
++            goto rows_done;
++        }
+         hr = WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
+         goto end;
+     }
+@@ -296,7 +306,7 @@ static HRESULT CDECL png_decoder_initialize(struct decoder *iface, IStream *stre
+     This->stride = (This->decoder_frame.width * This->decoder_frame.bpp + 7) / 8;
+     image_size = This->stride * This->decoder_frame.height;
+ 
+-    This->image_bits = malloc(image_size);
++    This->image_bits = calloc(1, image_size);
+     if (!This->image_bits)
+     {
+         hr = E_OUTOFMEMORY;
+@@ -313,8 +323,10 @@ static HRESULT CDECL png_decoder_initialize(struct decoder *iface, IStream *stre
+     for (i=0; i<This->decoder_frame.height; i++)
+         row_pointers[i] = This->image_bits + i * This->stride;
+ 
++    reading_rows = TRUE;
+     png_read_image(png_ptr, row_pointers);
+ 
++rows_done:
+     free(row_pointers);
+     row_pointers = NULL;
+ 

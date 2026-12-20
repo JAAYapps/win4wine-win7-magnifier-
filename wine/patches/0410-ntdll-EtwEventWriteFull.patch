@@ -1,0 +1,53 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] ntdll: Add EtwEventWriteFull
+
+Purpose: Windows 8.1's Local Session Manager (lsm.dll) writes its
+trace events with EtwEventWriteFull; the missing export stopped it.
+Windows behavior: EtwEventWriteFull(RegHandle, EventDescriptor,
+EventProperty, ActivityId, RelatedActivityId, UserDataCount, UserData)
+writes an event to the trace sessions that enabled the provider and
+returns ERROR_SUCCESS when none did.
+Wine before: no export. EtwEventWrite, EtwEventWriteEx and
+EtwEventWriteTransfer are FIXME stubs that return ERROR_SUCCESS; Wine
+has no trace sessions.
+Change: EtwEventWriteFull in the same form as its siblings.
+---
+ dlls/ntdll/misc.c     | 12 ++++++++++++
+ dlls/ntdll/ntdll.spec |  1 +
+ 2 files changed, 13 insertions(+)
+
+diff --git a/dlls/ntdll/misc.c b/dlls/ntdll/misc.c
+index b32ce22..c2147d0 100644
+--- a/dlls/ntdll/misc.c
++++ b/dlls/ntdll/misc.c
+@@ -482,6 +482,18 @@ ULONG WINAPI EtwEventWriteEx( REGHANDLE handle, const EVENT_DESCRIPTOR *descript
+     return ERROR_SUCCESS;
+ }
+ 
++/******************************************************************************
++ *                  EtwEventWriteFull (NTDLL.@)
++ */
++ULONG WINAPI EtwEventWriteFull( REGHANDLE handle, const EVENT_DESCRIPTOR *descriptor, USHORT property,
++                                const GUID *activity_id, const GUID *related_activity_id,
++                                ULONG data_count, EVENT_DATA_DESCRIPTOR *data )
++{
++    FIXME( "(%s, %p, %#x, %p, %p, %lu, %p): stub\n", wine_dbgstr_longlong(handle), descriptor, property,
++           activity_id, related_activity_id, data_count, data );
++    return ERROR_SUCCESS;
++}
++
+ /******************************************************************************
+  *                  EtwGetTraceEnableFlags (NTDLL.@)
+  */
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index d4d68ff..b76d281 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -57,6 +57,7 @@
+ @ stdcall EtwEventUnregister(int64)
+ @ stdcall EtwEventWrite(int64 ptr long ptr)
+ @ stdcall EtwEventWriteEx(int64 ptr int64 long ptr ptr long ptr)
++@ stdcall EtwEventWriteFull(int64 ptr long ptr ptr long ptr)
+ @ stdcall EtwEventWriteString(int64 long int64 wstr)
+ @ stdcall EtwEventWriteTransfer(int64 ptr ptr ptr long ptr)
+ @ stdcall EtwGetTraceEnableFlags(int64)

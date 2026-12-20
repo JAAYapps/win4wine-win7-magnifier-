@@ -1,0 +1,47 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] uxtheme: Windows 8.1's ordinals where XP does not use them
+
+Purpose: Windows 8.1's explorer.exe crashed at start in Wine's
+uxtheme (page fault reading address 13 in BufferedPaintSetAlpha).
+Windows behavior: Windows 8.1's explorer.exe imports uxtheme ordinals
+86, 98, 104, 106, 118, 120, 121 and 122 by number, and its shell32.dll
+imports 120 and 121; in Windows 8.1's uxtheme.dll 98 is
+GetImmersiveUserColorSetPreference, 120 GetUserColorPreference, 121
+GetColorFromPreference, and 86, 104, 106, 118 and 122 have no name.
+Wine before: patch 0150 gives the named exports XP's ordinals and
+winebuild numbers the rest in the free slots, so explorer's ordinal 98
+reached BufferedPaintSetAlpha with other arguments, and 118, 120 and
+121 reached win4wine's own Win4Wine exports.
+Change: ordinals 98, 106, 118, 120, 121 and 122 are Windows 8.1's, as
+stubs; the exports winebuild numbers move up (99 to 127 now). 86 stays
+XP's HitTestThemeBackground and 104 Windows 10's
+RefreshImmersiveColorPolicyState.
+Evidence: Windows 8.1's explorer.exe now stops on "Unimplemented
+function uxtheme.dll.GetImmersiveUserColorSetPreference" instead of the
+crash. No file in the Windows 7 prefix imports uxtheme by an ordinal
+from 95 to 127 (its imports by number are 1 to 86); win4wine finds its
+Win4Wine exports by name.
+Scope: uxtheme's export numbers 98 to 127; names are unchanged.
+---
+ dlls/uxtheme/uxtheme.spec | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/dlls/uxtheme/uxtheme.spec b/dlls/uxtheme/uxtheme.spec
+index 4084b80..3f67c5d 100644
+--- a/dlls/uxtheme/uxtheme.spec
++++ b/dlls/uxtheme/uxtheme.spec
+@@ -54,6 +54,14 @@
+ 137 stdcall -noname IsDarkModeAllowedForWindow(ptr)
+ 138 stdcall -noname ShouldSystemUseDarkMode()
+ 
++# Windows 8.1's ordinals that its explorer.exe and shell32.dll import by number
++98 stub GetImmersiveUserColorSetPreference
++106 stub @
++118 stub @
++120 stub GetUserColorPreference
++121 stub GetColorFromPreference
++122 stub @
++
+ # Standard functions
+ @ stdcall BeginBufferedAnimation(ptr ptr ptr long ptr ptr ptr ptr)
+ @ stdcall BeginBufferedPaint(ptr ptr long ptr ptr)

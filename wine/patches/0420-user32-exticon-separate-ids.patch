@@ -1,0 +1,88 @@
+From: win4wine
+Subject: [PATCH] user32: Keep icon identifiers apart from the icons in PrivateExtractIcons.
+
+Without an identifier array from the caller, ICO_ExtractIconExW kept the
+identifiers in the caller's icon handle array. On 64-bit a handle is
+twice as wide as an identifier, so the first icon written there
+overwrote the identifier of the next: with two sizes requested (packed
+in the size arguments) the second size's icon was never made ("icon
+entry 0 not found"). Windows 8.1's Start screen asks so for every tile
+icon, passing no identifier array.
+
+Keep them in an array of our own instead.
+---
+ dlls/user32/exticon.c | 24 ++++++++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/user32/exticon.c b/dlls/user32/exticon.c
+index cf54629..f75623c 100644
+--- a/dlls/user32/exticon.c
++++ b/dlls/user32/exticon.c
+@@ -310,6 +310,7 @@ static UINT ICO_ExtractIconExW(
+         WCHAR		szExePath[MAX_PATH], szExpanded[MAX_PATH];
+         DWORD		dwSearchReturn, dwExpanded;
+         BOOL		tried_mui = FALSE;
++	UINT		*ids = NULL;
+ 
+ 	TRACE("%s, %d, %d %p 0x%08x\n", debugstr_w(lpszExeFileName), nIconIndex, nIcons, pIconId, flags);
+ 
+@@ -327,9 +328,24 @@ static UINT ICO_ExtractIconExW(
+         }
+         get_xp_shell_icon_file( szExePath, ARRAY_SIZE(szExePath) );
+ 
++	/* Without an identifier array from the caller, keep the identifiers in
++	 * one of our own: the handle array can't hold them, as each handle
++	 * written there would overwrite identifiers still to be used where a
++	 * handle is wider than an identifier (64-bit). One spare entry, as the
++	 * second size's identifier may follow the last requested one. */
++	if (!pIconId && RetPtr)
++	{
++	    if (!(ids = calloc( nIcons + 1, sizeof(*ids) ))) return 0;
++	    pIconId = ids;
++	}
++
+ map:
+ 	hFile = CreateFileW(szExePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0);
+-	if (hFile == INVALID_HANDLE_VALUE) return ret;
++	if (hFile == INVALID_HANDLE_VALUE)
++	{
++	    free(ids);
++	    return ret;
++	}
+ 	fsizel = GetFileSize(hFile,&fsizeh);
+ 
+ 	/* Map the file */
+@@ -338,6 +354,7 @@ map:
+ 	if (!fmapping)
+ 	{
+           WARN("CreateFileMapping error %ld\n", GetLastError() );
++	  free(ids);
+ 	  return 0xFFFFFFFF;
+ 	}
+ 
+@@ -345,6 +362,7 @@ map:
+ 	{
+           WARN("MapViewOfFile error %ld\n", GetLastError() );
+ 	  CloseHandle(fmapping);
++	  free(ids);
+ 	  return 0xFFFFFFFF;
+ 	}
+ 	CloseHandle(fmapping);
+@@ -357,9 +375,6 @@ map:
+ 	if (pIconId) /* Invalidate first icon identifier */
+ 		*pIconId = 0xFFFFFFFF;
+ 
+-	if (!pIconId) /* if no icon identifier array present use the icon handle array as intermediate storage */
+-	  pIconId = (UINT*)RetPtr;
+-
+ 	sig = USER32_GetResourceTable(peimage, fsizel, &pData);
+ 
+ /* ico file or NE exe/dll*/
+@@ -595,6 +610,7 @@ map:
+ 
+ end:
+ 	UnmapViewOfFile(peimage);	/* success */
++	free(ids);
+ 	return ret;
+ }
+ 

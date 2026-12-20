@@ -1,0 +1,67 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] shcore: SHQueueUserWorkItem
+
+Purpose: Windows 8.1's explorer.exe stopped at start on "Unimplemented
+function shcore.dll.SHQueueUserWorkItem".
+Windows behavior: from Windows 8 on, shcore.dll exports
+SHQueueUserWorkItem as ordinal 162; Windows 8.1's explorer.exe imports
+it from there. It queues a thread pool work item; the documented flags
+TPS_LONGEXECTIME and TPS_EXECUTEIO ask for a long-running item and an
+I/O thread (Microsoft's documentation of SHQueueUserWorkItem).
+Wine before: shcore had a stub; Wine's shlwapi has it (ordinal 260),
+passing no flags on.
+Change: shcore implements it as shlwapi does, and passes
+TPS_LONGEXECTIME on as WT_EXECUTELONGFUNCTION and TPS_EXECUTEIO as
+WT_EXECUTEINIOTHREAD, as shlwapi's SHSetTimerQueueTimer does. Priority,
+tag, id and module are still not supported (a FIXME).
+Evidence: Windows 8.1's explorer.exe gets past the call; its work item
+runs and stops on a delay-loaded Windows 8.1 DLL the test prefix lacked.
+Scope: shcore ordinal 162 only; Wine's shlwapi is unchanged.
+---
+ dlls/shcore/main.c      | 22 ++++++++++++++++++++++
+ dlls/shcore/shcore.spec |  2 +-
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/shcore/main.c b/dlls/shcore/main.c
+index f809ff9..c11bc1b 100644
+--- a/dlls/shcore/main.c
++++ b/dlls/shcore/main.c
+@@ -2743,3 +2743,25 @@ BOOL WINAPI SHFreeShared(HANDLE handle, DWORD pid)
+     local = SHMapHandle(handle, pid, GetCurrentProcessId(), FILE_MAP_ALL_ACCESS, DUPLICATE_CLOSE_SOURCE);
+     return CloseHandle(local);
+ }
++
++/*************************************************************************
++ * SHQueueUserWorkItem        [SHCORE.162]
++ *
++ * Windows 8.1's explorer.exe takes this from shcore. As Wine's shlwapi
++ * (ordinal 260): a thread pool work item, with TPS_LONGEXECTIME and
++ * TPS_EXECUTEIO passed on as SHSetTimerQueueTimer does.
++ */
++BOOL WINAPI SHQueueUserWorkItem(LPTHREAD_START_ROUTINE callback, void *context, LONG priority,
++                                DWORD_PTR tag, DWORD_PTR *id, const char *module, DWORD flags)
++{
++    ULONG pool_flags = WT_EXECUTEDEFAULT;
++
++    TRACE("%p, %p, %ld, %Ix, %p, %s, %#lx\n", callback, context, priority, tag, id, debugstr_a(module), flags);
++
++    if (flags & TPS_LONGEXECTIME) pool_flags |= WT_EXECUTELONGFUNCTION;
++    if (flags & TPS_EXECUTEIO) pool_flags |= WT_EXECUTEINIOTHREAD;
++    if (priority || tag || id || module || (flags & ~(TPS_LONGEXECTIME | TPS_EXECUTEIO)))
++        FIXME("unsupported arguments\n");
++
++    return QueueUserWorkItem(callback, context, pool_flags);
++}
+diff --git a/dlls/shcore/shcore.spec b/dlls/shcore/shcore.spec
+index 9f613fc..cd58658 100644
+--- a/dlls/shcore/shcore.spec
++++ b/dlls/shcore/shcore.spec
+@@ -135,7 +135,7 @@
+ 153 stub -noname SHAnsiToUnicodeCPAlloc
+ 160 stub -noname SHWaitForSendMessageThread
+ 161 stub -noname SHWaitForThreadWithWakeMask
+-162 stub -noname SHQueueUserWorkItem
++162 stdcall -noname SHQueueUserWorkItem(ptr ptr long long ptr str long)
+ 170 stub -noname PathIsNetworkPathW
+ 171 stub -noname PathIsNetworkPathA
+ 172 stub -noname PathBuildRootW

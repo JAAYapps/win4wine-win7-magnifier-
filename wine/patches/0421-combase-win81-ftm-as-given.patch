@@ -1,0 +1,45 @@
+From: win4wine
+Subject: [PATCH] combase: the free-threaded marshaler passes the pointer as given for Windows 8.1's shell too
+
+Purpose: let Windows 8.1's explorer open folder windows (explorer C:\).
+Windows 8.1 behavior: as Windows 7's (patch 0126), its explorer
+registers in the global interface table an interface of its own objects
+that their QueryInterface does not give: IBrowserProgressAggregator
+{5ea8eec4-c34b-4de0-9b56-0e15fd8c8f80}, when it opens a folder window.
+Wine before: patch 0126's in-process pass-through applied only with
+WIN4WINE_SHELL=win7; in the 8.1 session CoMarshalInterface failed with
+E_NOINTERFACE and no folder window was created for "explorer C:\".
+Change: the pass-through also applies with WIN4WINE_SHELL=win81.
+Evidence: run 351 logged "Failed to marshal the interface
+{5ea8eec4-...}, hr 0x80004002" and no window; with the change (runs
+352-355) the error is gone and explorer goes on to create the folder
+window. The folder view does not show yet.
+Scope: the free-threaded marshaler, within one process, only in the
+Windows 7 and Windows 8.1 shell sessions.
+---
+ dlls/combase/marshal.c | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/combase/marshal.c b/dlls/combase/marshal.c
+index 5a70381..d0c5e6b 100644
+--- a/dlls/combase/marshal.c
++++ b/dlls/combase/marshal.c
+@@ -321,12 +321,13 @@ static HRESULT WINAPI ftmarshaler_MarshalInterface(IMarshal *iface, IStream *str
+ 
+         data.value = 0;
+         hr = IUnknown_QueryInterface((IUnknown *)pv, riid, (void **)&data.object);
+-        if (FAILED(hr) && win4wine_shell() == WIN4WINE_SHELL_WIN7)
++        if (FAILED(hr) && (win4wine_shell() == WIN4WINE_SHELL_WIN7 ||
++                           win4wine_shell() == WIN4WINE_SHELL_WIN81))
+         {
+-            /* Windows 7's explorer registers in the global interface table
+-             * interfaces of its own objects that their QueryInterface does
+-             * not give (IBrowserProgressAggregator, opening a folder window);
+-             * within the process the pointer is passed as it is. */
++            /* Windows 7's and 8.1's explorer register in the global interface
++             * table interfaces of their own objects that their QueryInterface
++             * does not give (IBrowserProgressAggregator, opening a folder
++             * window); within the process the pointer is passed as it is. */
+             data.object = pv;
+             IUnknown_AddRef(data.object);
+             unknown_guid.Data1 = FTM_AS_GIVEN;

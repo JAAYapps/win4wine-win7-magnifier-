@@ -1,0 +1,99 @@
+From: win4wine
+Subject: [PATCH] win32u: Support UOI_IO in NtUserGetObjectInformation.
+
+Windows 8.1's twinui calls GetUserObjectInformationW(thread desktop,
+UOI_IO) (seen arriving in Wine's win32u). UOI_IO is documented: TRUE
+when the object receives input. Wine failed the call, and the Start
+screen's tile grid stayed hidden; with the call answered it shows.
+
+A desktop receives input when it is its window station's input
+desktop. Compare the full names of the desktop and of the input
+desktop (desktop names are unique), so the server protocol does not
+change. Also define UOI_HEAPSIZE and UOI_IO in winuser.h.
+---
+ dlls/win32u/winstation.c | 51 ++++++++++++++++++++++++++++++++++++++++++++++++
+ include/winuser.h        |  2 ++
+ 2 files changed, 53 insertions(+)
+
+diff --git a/dlls/win32u/winstation.c b/dlls/win32u/winstation.c
+index eaa5f40..0377c7d 100644
+--- a/dlls/win32u/winstation.c
++++ b/dlls/win32u/winstation.c
+@@ -666,6 +666,23 @@ NTSTATUS WINAPI NtUserBuildNameList( HWINSTA handle, ULONG size, struct ntuser_n
+ /***********************************************************************
+  *           NtUserGetObjectInformation   (win32u.@)
+  */
++/* Gets the "WinStation\Desktop" name of a desktop handle; FALSE if it is not a desktop. */
++static BOOL get_desktop_full_name( HANDLE handle, WCHAR *buffer, DWORD size )
++{
++    BOOL ret;
++
++    SERVER_START_REQ( set_user_object_info )
++    {
++        req->handle = wine_server_obj_handle( handle );
++        req->flags  = SET_USER_OBJECT_GET_FULL_NAME;
++        wine_server_set_reply( req, buffer, size - sizeof(WCHAR) );
++        ret = !wine_server_call_err( req ) && reply->is_desktop;
++        if (ret) buffer[wine_server_reply_size( reply ) / sizeof(WCHAR)] = 0;
++    }
++    SERVER_END_REQ;
++    return ret;
++}
++
+ BOOL WINAPI NtUserGetObjectInformation( HANDLE handle, INT index, void *info,
+                                         DWORD len, DWORD *needed )
+ {
+@@ -748,6 +765,40 @@ BOOL WINAPI NtUserGetObjectInformation( HANDLE handle, INT index, void *info,
+         }
+         return ret;
+ 
++    case UOI_IO:
++        {
++            WCHAR name[MAX_PATH], input_name[MAX_PATH];
++            BOOL *is_input = info;
++            HDESK input;
++
++            if (needed) *needed = sizeof(*is_input);
++            if (len < sizeof(*is_input))
++            {
++                RtlSetLastWin32Error( ERROR_BUFFER_OVERFLOW );
++                return FALSE;
++            }
++            SERVER_START_REQ( set_user_object_info )
++            {
++                req->handle = wine_server_obj_handle( handle );
++                req->flags  = 0;
++                ret = !wine_server_call_err( req );
++            }
++            SERVER_END_REQ;
++            if (!ret) return FALSE;
++
++            /* A desktop is receiving input when it is its window station's
++             * input desktop; desktop names are unique, so compare them. */
++            *is_input = FALSE;
++            if (get_desktop_full_name( handle, name, sizeof(name) )
++                    && (input = NtUserOpenInputDesktop( 0, FALSE, 0 )))
++            {
++                if (get_desktop_full_name( input, input_name, sizeof(input_name) ))
++                    *is_input = !wcsicmp( name, input_name );
++                NtUserCloseDesktop( input );
++            }
++        }
++        return TRUE;
++
+     case UOI_USER_SID:
+         FIXME( "not supported index %d\n", index );
+         /* fall through */
+diff --git a/include/winuser.h b/include/winuser.h
+index fffa552..510654b 100644
+--- a/include/winuser.h
++++ b/include/winuser.h
+@@ -99,6 +99,8 @@ typedef void* HPOWERNOTIFY;
+ #define UOI_NAME        2
+ #define UOI_TYPE        3
+ #define UOI_USER_SID    4
++#define UOI_HEAPSIZE    5
++#define UOI_IO          6
+ 
+ #define WSF_VISIBLE     1
+ #define DF_ALLOWOTHERACCOUNTHOOK  1
